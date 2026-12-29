@@ -6,8 +6,8 @@
 
 ## 1. Current Status
 - **Active Phase:** Phase 1 — Project Setup, Polyglot Build Pipeline, and GitHub Actions CI/CD
-- **Current Task:** `P1-T1` (Not Started)
-- **Last Completed Task:** None (Planning and architecture docs finalized)
+- **Current Task:** `P1-T2` (Not Started)
+- **Last Completed Task:** `P1-T1` (Repository skeleton, Apache-2.0 `LICENSE`, `.gitignore`, `rust-toolchain.toml`, WSL2 toolchain verification)
 - **CI/CD Status:** Not yet configured (scheduled for `P1-T4`)
 - **Blockers:** None
 
@@ -17,7 +17,7 @@
 
 | Phase | Name | Status | Exit Gate |
 | :--- | :--- | :--- | :--- |
-| **Phase 1** | Project Setup, Polyglot Build Pipeline, and CI/CD | **Not Started** | Local `cargo test -j 2` + `pytest` pass; GitHub Actions `ubuntu-24.04` CI green |
+| **Phase 1** | Project Setup, Polyglot Build Pipeline, and CI/CD | **In Progress** (`P1-T1` done) | Local `cargo test -j 2` + `pytest` pass; GitHub Actions `ubuntu-24.04` CI green |
 | **Phase 2** | Baseline Polyglot Fuzzing Engine and Warm-Up Pipeline | Locked | `neurofuzz warmup` runs at >= 2,000 execs/sec on `cJSON` (< 2GB RAM), yields >= 1,000 pairs |
 | **Phase 3** | Brain 1 (The Reflex) Training, Evaluation, and ONNX Export | Locked | Macro-F1 >= 0.55, Accuracy >= 90%, `reflex.onnx` < 20 MB, numerical grad check passes |
 | **Phase 4** | Native C++ ONNX Saliency and Rust UCB1 Bandit Scheduler | Locked | C++ top-32 saliency < 5ms/batch on CPU; Bandit shifts to neural arm on stall; 10-min `fuzz` clean |
@@ -27,14 +27,25 @@
 ---
 
 ## 3. Next Immediate Action
-- **Task ID:** `P1-T1`
+- **Task ID:** `P1-T2`
 - **Task File:** `docs/tasks/PHASE-1-TASKS.md`
-- **Goal:** Create the repository folder skeleton, Apache-2.0 `LICENSE`, `.gitignore`, and `rust-toolchain.toml`, and verify WSL2 Ubuntu toolchain versions (`nasm`, `clang`, `cmake`, `cargo`, `python3`).
+- **Goal:** Create minimal compiling stubs for `x86_64` Assembly (`asm/`), C++20 (`cpp_engine/`), and Rust (`rust_core/`) linked via `rust_core/build.rs`, proving end-to-end C-FFI execution on Linux.
 
 ---
 
-## 4. Session Log
+## 4. Verified Local WSL2 Toolchains (`P1-T1`)
+- `nasm`: `NASM version 3.01`
+- `clang++`: `Ubuntu clang version 21.1.8 (6ubuntu1)`
+- `cmake`: `cmake version 4.2.3`
+- `rustc`: `rustc 1.101.0 (4fe83d837 2026-12-22)` (`rustfmt`, `clippy` installed; pinned in `rust-toolchain.toml`)
+- `cargo`: `cargo 1.101.0 (6b5fa4792 2026-12-16)`
+- `python3`: `Python 3.14.4`
+
+---
+
+## 5. Session Log
 
 | Date | Task ID | Summary | Verification Result | Commit Hash |
 | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-30 | `SETUP` | Created `AGENTS.md`, `SPEC.md`, `ARCHITECTURE.md`, `PLAN.md`, `DECISIONS.md`, `PROGRESS.md`. | Docs reviewed and approved | — |
+| 2026-12-30 | `P1-T1` | Created repo directory skeleton (`.gitkeep`), Apache-2.0 `LICENSE`, `.gitignore`, and pinned `rust-toolchain.toml` (`1.101.0`). | `nasm`, `clang++`, `cmake`, `rustc`, `cargo`, `python3` all exited `0`; `git status` clean | pending commit |

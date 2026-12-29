@@ -1,0 +1,27 @@
+# Rust
+rust_core/target/
+**/*.rs.bk
+
+# C++ / NASM
+cpp_engine/build/
+*.o
+*.a
+*.so
+
+# Python
+py_ml/.venv/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+
+# Fuzzing & ML artifacts
+warmup_data/
+crashes/
+*.onnx
+*.npz
+*.parquet
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
