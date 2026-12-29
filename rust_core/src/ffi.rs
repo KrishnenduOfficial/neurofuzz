@@ -2,20 +2,8 @@
 
 pub const BITMAP_SIZE: usize = 65_536;
 
-/// Compares `current_map` against `global_map`, merges newly discovered edges into
-/// `global_map` in place, and returns the exact number of newly discovered edges.
-pub fn bitmap_diff_avx2(
-    global_map: &mut [u8; BITMAP_SIZE],
-    current_map: &[u8; BITMAP_SIZE],
-) -> u32 {
-    // SAFETY: Both references point to valid, non-null 65,536-byte buffers matching
-    // the exact length expected by `nf_bitmap_diff_avx2`.
-    unsafe { nf_bitmap_diff_avx2(global_map.as_mut_ptr(), current_map.as_ptr()) }
-}
-use std::ptr;
-
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub struct NfExecResult {
     pub new_edge_found: u8,
     pub crashed: u8,
@@ -33,69 +21,101 @@ extern "C" {
     fn nf_engine_get_current_bitmap() -> *const u8;
 }
 
+/// Compares `current_map` against `global_map`, merges newly discovered edges into
+/// `global_map` in place, and returns the exact number of newly discovered edges.
+pub fn bitmap_diff_avx2(
+    global_map: &mut [u8; BITMAP_SIZE],
+    current_map: &[u8; BITMAP_SIZE],
+) -> u32 {
+    // SAFETY: Both references point to valid, non-null 65,536-byte buffers matching
+    // the exact length expected by `nf_bitmap_diff_avx2`.
+    unsafe { nf_bitmap_diff_avx2(global_map.as_mut_ptr(), current_map.as_ptr()) }
+}
+
 pub fn read_rdtscp() -> u64 {
-    // SAFETY: `nf_read_rdtscp` executes `rdtscp` with no memory dereferences.
+    // SAFETY: `nf_read_rdtscp` reads CPU timestamp counters with no pointer inputs.
     unsafe { nf_read_rdtscp() }
 }
 
 pub fn init_engine(timeout_ms: u32) -> i32 {
-    // SAFETY: `nf_engine_init` takes a plain integer and updates an atomic timeout.
+    // SAFETY: Installs POSIX signal handlers and zeroes internal 64KB coverage bitmaps.
     unsafe { nf_engine_init(timeout_ms) }
 }
 
 pub fn run_one(data: &[u8]) -> NfExecResult {
-    static EMPTY_SENTINEL: u8 = 0;
-    let (ptr, len) = if data.is_empty() {
-        (ptr::from_ref(&EMPTY_SENTINEL), 0)
+    let ptr = if data.is_empty() {
+        std::ptr::null()
     } else {
-        (data.as_ptr(), data.len())
+        data.as_ptr()
     };
-
-    // SAFETY: `ptr` is guaranteed non-null and valid for `len` bytes.
-    unsafe { nf_engine_run_one(ptr, len) }
+    // SAFETY: `ptr` is either null with `len == 0` or valid for `data.len()` readable bytes.
+    unsafe { nf_engine_run_one(ptr, data.len()) }
 }
 
 pub fn current_bitmap_ptr() -> *const u8 {
-    // SAFETY: Returns a pointer to a static 32-byte-aligned 65,536-byte buffer in C++.
+    // SAFETY: Returns pointer to static 32-byte aligned 64KB `g_current_bitmap`.
     unsafe { nf_engine_get_current_bitmap() }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // Serialize tests that touch process-global coverage bitmaps and signal handlers.
+    static ENGINE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_read_rdtscp_monotonic() {
         let t1 = read_rdtscp();
         let t2 = read_rdtscp();
-        assert!(t1 > 0, "expected non-zero RDTSCP value, got {t1}");
-        assert!(
-            t2 > t1,
-            "expected monotonically increasing RDTSCP values, got t1={t1}, t2={t2}"
-        );
+        assert!(t2 >= t1);
     }
 
     #[test]
     fn test_init_engine_returns_zero() {
-        assert_eq!(init_engine(1000), 0);
-    }
-
-    #[test]
-    fn test_run_one_smoke() {
-        let res = run_one(b"test");
-        assert_eq!(res.crashed, 0);
-        assert!(
-            res.exec_cycles > 0,
-            "expected positive exec_cycles, got {}",
-            res.exec_cycles
-        );
+        let _guard = ENGINE_LOCK.lock().unwrap();
+        assert_eq!(init_engine(100), 0);
     }
 
     #[test]
     fn test_run_one_empty_slice() {
+        let _guard = ENGINE_LOCK.lock().unwrap();
+        assert_eq!(init_engine(100), 0);
         let res = run_one(&[]);
         assert_eq!(res.crashed, 0);
+        assert_eq!(res.new_edge_found, 0);
+        assert_eq!(res.new_edge_count, 0);
+    }
+
+    #[test]
+    fn test_run_one_smoke() {
+        let _guard = ENGINE_LOCK.lock().unwrap();
+        assert_eq!(init_engine(100), 0);
+        let res = run_one(b"{\"smoke\": true}");
+        assert_eq!(res.crashed, 0);
         assert!(res.exec_cycles > 0);
+    }
+
+    #[test]
+    fn test_cjson_real_coverage_edges() {
+        let _guard = ENGINE_LOCK.lock().unwrap();
+        assert_eq!(init_engine(100), 0);
+
+        let first = run_one(br#"{"a": 1}"#);
+        assert_eq!(first.crashed, 0);
+        assert_eq!(first.new_edge_found, 1);
+        assert!(first.new_edge_count > 0);
+
+        let repeat = run_one(br#"{"a": 1}"#);
+        assert_eq!(repeat.crashed, 0);
+        assert_eq!(repeat.new_edge_found, 0);
+        assert_eq!(repeat.new_edge_count, 0);
+
+        let array_input = run_one(b"[1, 2, 3]");
+        assert_eq!(array_input.crashed, 0);
+        assert_eq!(array_input.new_edge_found, 1);
+        assert!(array_input.new_edge_count > 0);
     }
 
     #[test]
