@@ -1,5 +1,17 @@
 #![allow(dead_code)]
 
+pub const BITMAP_SIZE: usize = 65_536;
+
+/// Compares `current_map` against `global_map`, merges newly discovered edges into
+/// `global_map` in place, and returns the exact number of newly discovered edges.
+pub fn bitmap_diff_avx2(
+    global_map: &mut [u8; BITMAP_SIZE],
+    current_map: &[u8; BITMAP_SIZE],
+) -> u32 {
+    // SAFETY: Both references point to valid, non-null 65,536-byte buffers matching
+    // the exact length expected by `nf_bitmap_diff_avx2`.
+    unsafe { nf_bitmap_diff_avx2(global_map.as_mut_ptr(), current_map.as_ptr()) }
+}
 use std::ptr;
 
 #[repr(C)]
@@ -91,5 +103,59 @@ mod tests {
         let ptr = current_bitmap_ptr();
         assert!(!ptr.is_null());
         assert_eq!(ptr.align_offset(32), 0);
+    }
+
+    #[test]
+    fn test_bitmap_diff_all_zero_returns_zero() {
+        let mut global_map = [0u8; BITMAP_SIZE];
+        let current_map = [0u8; BITMAP_SIZE];
+
+        let new_edges = bitmap_diff_avx2(&mut global_map, &current_map);
+        assert_eq!(new_edges, 0);
+        assert!(global_map.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_bitmap_diff_new_edges_and_global_update() {
+        let mut global_map = [0u8; BITMAP_SIZE];
+        let mut current_map = [0u8; BITMAP_SIZE];
+
+        let indices = [0usize, 1, 31, 1024, 32_768];
+        let values = [0x01u8, 0x02, 0x7F, 0x80, 0xFF];
+        for (&idx, &val) in indices.iter().zip(values.iter()) {
+            current_map[idx] = val;
+        }
+
+        let new_edges = bitmap_diff_avx2(&mut global_map, &current_map);
+        assert_eq!(new_edges, 5);
+
+        for (&idx, &val) in indices.iter().zip(values.iter()) {
+            assert_eq!(global_map[idx], val);
+        }
+    }
+
+    #[test]
+    fn test_bitmap_diff_repeat_call_returns_zero() {
+        let mut global_map = [0u8; BITMAP_SIZE];
+        let mut current_map = [0u8; BITMAP_SIZE];
+
+        for idx in [3usize, 17, 256, 4096, 12_345] {
+            current_map[idx] = 1;
+        }
+
+        assert_eq!(bitmap_diff_avx2(&mut global_map, &current_map), 5);
+        assert_eq!(bitmap_diff_avx2(&mut global_map, &current_map), 0);
+    }
+
+    #[test]
+    fn test_bitmap_diff_boundary_offset_65535() {
+        let mut global_map = [0u8; BITMAP_SIZE];
+        let mut current_map = [0u8; BITMAP_SIZE];
+
+        current_map[65_535] = 1;
+
+        assert_eq!(bitmap_diff_avx2(&mut global_map, &current_map), 1);
+        assert_eq!(global_map[65_535], 1);
+        assert_eq!(bitmap_diff_avx2(&mut global_map, &current_map), 0);
     }
 }
