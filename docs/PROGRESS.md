@@ -6,9 +6,9 @@
 
 ## 1. Current Status
 - **Active Phase:** Phase 2 — Baseline Polyglot Fuzzing Engine and Warm-Up Pipeline
-- **Current Task:** `P2-T1` (Not Started)
-- **Last Completed Task:** `P1-T4` (GitHub Actions CI/CD pipeline on `ubuntu-24.04` passing green; Phase 1 complete)
-- **CI/CD Status:** Green on `ubuntu-24.04` (`rust-native-ci` + `python-ml-ci`)
+- **Current Task:** `P2-T2` (Not Started)
+- **Last Completed Task:** `P2-T1` (Full AVX2 SIMD 64KB bitmap diff kernel in `asm/bitmap_diff_avx2.asm` + safe Rust wrapper and 4 unit tests in `rust_core/src/ffi.rs`)
+- **CI/CD Status:** Green on `ubuntu-24.04` (`rust-native-ci` + `python-ml-ci`); `P2-T1` verified locally
 - **Blockers:** None
 
 ---
@@ -18,7 +18,7 @@
 | Phase | Name | Status | Exit Gate |
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | Project Setup, Polyglot Build Pipeline, and CI/CD | **Complete** (`P1-T1`–`P1-T4`) | Local `cargo test -j 2` + `pytest` pass; GitHub Actions `ubuntu-24.04` CI green |
-| **Phase 2** | Baseline Polyglot Fuzzing Engine and Warm-Up Pipeline | **In Progress** (`P2-T1` next) | `neurofuzz warmup` runs at >= 2,000 execs/sec on `cJSON` (< 2GB RAM), yields >= 1,000 pairs |
+| **Phase 2** | Baseline Polyglot Fuzzing Engine and Warm-Up Pipeline | **In Progress** (`P2-T1` complete; `P2-T2` next) | `neurofuzz warmup` runs at >= 2,000 execs/sec on `cJSON` (< 2GB RAM), yields >= 1,000 pairs |
 | **Phase 3** | Brain 1 (The Reflex) Training, Evaluation, and ONNX Export | Locked | Macro-F1 >= 0.55, Accuracy >= 90%, `reflex.onnx` < 20 MB, numerical grad check passes |
 | **Phase 4** | Native C++ ONNX Saliency and Rust UCB1 Bandit Scheduler | Locked | C++ top-32 saliency < 5ms/batch on CPU; Bandit shifts to neural arm on stall; 10-min `fuzz` clean |
 | **Phase 5** | Multi-Seed Modal Benchmarking and DuckDB Analytics | Locked | Multi-seed NeuroFuzz vs. AFL++ on `cJSON`, `zlib`, `libpng` completes; DuckDB plots generated |
@@ -27,9 +27,9 @@
 ---
 
 ## 3. Next Immediate Action
-- **Task ID:** `P2-T1`
+- **Task ID:** `P2-T2`
 - **Task File:** `docs/tasks/PHASE-2-TASKS.md`
-- **Goal:** Begin Phase 2 baseline polyglot fuzzing engine implementation.
+- **Goal:** Implement SanitizerCoverage 64KB bitmap callback, persistent-mode C++20 target runner with crash/timeout guards, and instrumented `cJSON` QA harness.
 
 ---
 
@@ -52,3 +52,4 @@
 | 2026-12-30 | `P1-T2` | Added NASM stubs (`rdtscp_timer.asm`, `bitmap_diff_avx2.asm`), C++20 FFI header/runner, `rust_core/build.rs`, and Rust FFI smoke tests. | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test -j 2` exited `0` (5/5 tests passed) | 248b96a |
 | 2026-12-30 | `P1-T3` | Configured `py_ml/` (`pyproject.toml`, `requirements.txt`, `src/__init__.py`, `tests/test_smoke.py`) with pinned dependencies (`numpy==2.6.0, scikit-learn==1.10.0, pytest==9.2.0`). | `pytest -v` exited `0` (3/3 passed); `py_ml/.venv/` ignored by git | 84bf0bd |
 | 2026-12-30 | `P1-T4` | Added `.github/workflows/ci.yml` pinned to `ubuntu-24.04` (`rust-native-ci` + `python-ml-ci`) and completed Phase 1 Exit Gate. | Local `cargo test -j 2` & `pytest -v` passed; GitHub Actions `ubuntu-24.04` 100% green | 0100f03 |
+| 2026-12-30 | `P2-T1` | Implemented 65,536-byte AVX2 SIMD bitmap diff kernel (`asm/bitmap_diff_avx2.asm`) and safe `[u8; 65536]` Rust wrapper with 4 unit tests (`rust_core/src/ffi.rs`). | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test -j 2` exited `0` (9/9 tests passed) | fb5ee19 |
