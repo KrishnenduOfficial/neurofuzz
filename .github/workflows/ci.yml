@@ -76,6 +76,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install -r ../modal_jobs/requirements.txt
 
       - name: Run pytest smoke tests
         run: pytest -v
