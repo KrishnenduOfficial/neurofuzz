@@ -3,6 +3,7 @@
 //! Exposes the Phase 2 baseline subcommands (`warmup`, `triage`, `update`) while keeping
 //! all unsafe C-FFI boundaries strictly isolated inside `ffi.rs`.
 
+mod bandit;
 mod corpus;
 mod ffi;
 mod mutator;
