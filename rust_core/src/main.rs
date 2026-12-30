@@ -1,6 +1,6 @@
 //! NeuroFuzz CLI entry point.
 //!
-//! Exposes the Phase 2 baseline subcommands (`warmup`, `triage`, `update`) while keeping
+//! Exposes `warmup`, `fuzz`, `triage`, and `update` subcommands while keeping
 //! all unsafe C-FFI boundaries strictly isolated inside `ffi.rs`.
 
 mod bandit;
@@ -23,8 +23,9 @@ use clap::{Parser, Subcommand};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
+use crate::bandit::{Arm, Ucb1Bandit};
 use crate::corpus::Corpus;
-use crate::ffi::BITMAP_SIZE;
+use crate::ffi::{OnnxSaliencyHandle, BITMAP_SIZE};
 use crate::mutator::HavocMutator;
 use crate::triage::{CrashRecord, CrashTriager};
 
@@ -32,9 +33,13 @@ use crate::triage::{CrashRecord, CrashTriager};
 const DEFAULT_TIMEOUT_MS: u32 = 100;
 /// Default upper bound on saved warm-up pairs to keep local disk usage bounded on 8GB laptops.
 const DEFAULT_MAX_WARMUP_PAIRS: usize = 15_000;
+/// Default cap on in-memory corpus entries during long `neurofuzz fuzz` runs (`P4-T4` spec).
+const DEFAULT_MAX_CORPUS_ENTRIES: usize = 10_000;
+/// Number of target executions per UCB1 Bandit arm pull (`P4-T4` spec).
+const BANDIT_BATCH_SIZE: usize = 32;
 /// Sampling stride for checking distinct coverage-bitmap profiles when no brand-new global edge fired.
 const PROFILE_SAMPLE_STRIDE: u64 = 8;
-/// Live status reporting interval during warm-up fuzzing.
+/// Live status reporting interval during fuzzing and warm-up runs.
 const STATS_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
@@ -81,6 +86,41 @@ enum Commands {
         max_pairs: usize,
     },
 
+    /// Run neural-guided fuzzing combining Brain 1 ONNX saliency with the UCB1 Bandit scheduler.
+    Fuzz {
+        /// Directory containing starter seed files (e.g., `targets/cjson/seeds`).
+        #[arg(long)]
+        seeds: PathBuf,
+
+        /// Path to trained Brain 1 combined forward+gradient ONNX model (`models/<target>/reflex.onnx`).
+        #[arg(long)]
+        model: PathBuf,
+
+        /// Directory where deduplicated crash inputs and JSON metadata are written.
+        #[arg(long)]
+        crashes: PathBuf,
+
+        /// Duration of the fuzzing run in minutes (fractional values like `0.2` are supported).
+        #[arg(long)]
+        minutes: f64,
+
+        /// Deterministic 64-bit RNG seed for reproducible fuzzing runs.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+
+        /// Per-input execution timeout guard in milliseconds.
+        #[arg(long, default_value_t = DEFAULT_TIMEOUT_MS)]
+        timeout_ms: u32,
+
+        /// Maximum number of entries retained in the in-memory corpus.
+        #[arg(long, default_value_t = DEFAULT_MAX_CORPUS_ENTRIES)]
+        max_corpus: usize,
+
+        /// Optional latency benchmark mode: run N ONNX top-32 saliency calls on starter seeds and exit.
+        #[arg(long)]
+        bench_saliency: Option<usize>,
+    },
+
     /// Read deduplicated `*.json` crash metadata files and print a summary table.
     Triage {
         /// Directory containing crash `<hash>.json` metadata records.
@@ -90,6 +130,18 @@ enum Commands {
 
     /// Offline-safe update command stub reserved for v2.0 versioned Brain 2 LoRA adapters.
     Update,
+}
+
+#[derive(Debug)]
+struct FuzzConfig {
+    seeds_dir: PathBuf,
+    model_path: PathBuf,
+    crashes_dir: PathBuf,
+    minutes: f64,
+    seed: u64,
+    timeout_ms: u32,
+    max_corpus: usize,
+    bench_saliency: Option<usize>,
 }
 
 fn main() -> ExitCode {
@@ -116,6 +168,25 @@ fn main() -> ExitCode {
                 max_pairs,
             )
         }
+        Commands::Fuzz {
+            seeds,
+            model,
+            crashes,
+            minutes,
+            seed,
+            timeout_ms,
+            max_corpus,
+            bench_saliency,
+        } => run_fuzz(&FuzzConfig {
+            seeds_dir: seeds,
+            model_path: model,
+            crashes_dir: crashes,
+            minutes,
+            seed,
+            timeout_ms,
+            max_corpus,
+            bench_saliency,
+        }),
         Commands::Triage { crashes } => run_triage(&crashes),
         Commands::Update => {
             let code = update::run_update();
@@ -332,6 +403,268 @@ fn print_warmup_stats(
     );
 }
 
+/// Validates `--model` and runs the Brain 1 ONNX saliency + UCB1 Bandit fuzzing loop.
+fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
+    if !cfg.model_path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "ONNX model not found at `{}`. Run Phase 3 training first (e.g., `modal run --detach modal_jobs/train_reflex.py --target cjson` and download `models/cjson/reflex.onnx`).",
+                cfg.model_path.display()
+            ),
+        ));
+    }
+
+    let mut corpus = Corpus::load_seeds(&cfg.seeds_dir)?;
+    let onnx = OnnxSaliencyHandle::load(&cfg.model_path).map_err(io::Error::other)?;
+
+    if let Some(bench_iters) = cfg.bench_saliency {
+        return run_saliency_benchmark(&onnx, corpus.seeds(), bench_iters);
+    }
+
+    if !cfg.minutes.is_finite() || cfg.minutes <= 0.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--minutes must be a positive finite number, got {}",
+                cfg.minutes
+            ),
+        ));
+    }
+
+    let init_rc = ffi::init_engine(cfg.timeout_ms);
+    if init_rc != 0 {
+        return Err(io::Error::other(format!(
+            "nf_engine_init({}) failed with status {init_rc}",
+            cfg.timeout_ms
+        )));
+    }
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let handler_flag = Arc::clone(&stop_flag);
+    ctrlc::set_handler(move || {
+        handler_flag.store(true, Ordering::SeqCst);
+    })
+    .map_err(|err| io::Error::other(format!("failed to install Ctrl+C handler: {err}")))?;
+
+    let mut bandit = Ucb1Bandit::default();
+    let mut mutator = HavocMutator::new(cfg.seed);
+    let mut selector_rng = StdRng::seed_from_u64(cfg.seed ^ 0x9E37_79B9_7F4A_7C15);
+    let mut triager = CrashTriager::new();
+
+    let duration = Duration::from_secs_f64(cfg.minutes * 60.0);
+    let start = Instant::now();
+    let mut last_report = start;
+
+    let mut total_execs: u64 = 0;
+    let mut total_edges: u64 = 0;
+    let mut total_saliency_ms: f64 = 0.0;
+    let mut saliency_calls: u64 = 0;
+
+    // 1. Prime coverage with all starter seeds before bandit-scheduled mutation begins.
+    let initial_seeds = corpus.seeds().to_vec();
+    for initial_input in &initial_seeds {
+        if stop_flag.load(Ordering::Relaxed) || start.elapsed() >= duration {
+            break;
+        }
+        let res = ffi::run_one(initial_input);
+        total_execs += 1;
+        total_edges += u64::from(res.new_edge_count);
+        if res.crashed != 0 {
+            let _ = triager.record_crash(&cfg.crashes_dir, res.crash_hash, initial_input)?;
+        }
+    }
+
+    // 2. Main UCB1 Bandit loop scheduling batches of 32 Havoc vs. NeuralSaliency mutations.
+    while !stop_flag.load(Ordering::Relaxed) && start.elapsed() < duration {
+        let arm = bandit.select_arm();
+        let mut batch_new_edges: u32 = 0;
+        let mut batch_cycles: u64 = 0;
+
+        match arm {
+            Arm::Havoc => {
+                for _ in 0..BANDIT_BATCH_SIZE {
+                    let corpus_len = corpus.len();
+                    let base_idx = selector_rng.random_range(0..corpus_len);
+                    let donor_idx = selector_rng.random_range(0..corpus_len);
+
+                    let base_seed = corpus
+                        .get(base_idx)
+                        .expect("corpus is guaranteed non-empty after load_seeds");
+                    let splice_donor = if corpus_len > 1 && donor_idx != base_idx {
+                        corpus.get(donor_idx)
+                    } else {
+                        None
+                    };
+
+                    let candidate = mutator.mutate(base_seed, splice_donor);
+                    let res = ffi::run_one(&candidate);
+                    total_execs += 1;
+                    batch_cycles = batch_cycles.saturating_add(res.exec_cycles);
+
+                    if res.crashed != 0 {
+                        let _ =
+                            triager.record_crash(&cfg.crashes_dir, res.crash_hash, &candidate)?;
+                    }
+                    if res.new_edge_found != 0 {
+                        batch_new_edges = batch_new_edges.saturating_add(res.new_edge_count);
+                        total_edges += u64::from(res.new_edge_count);
+                        if corpus.len() < cfg.max_corpus {
+                            let _ = corpus.add_seed(candidate);
+                        }
+                    }
+                }
+            }
+            Arm::NeuralSaliency => {
+                let base_idx = selector_rng.random_range(0..corpus.len());
+                let base_seed = corpus
+                    .get(base_idx)
+                    .expect("corpus is guaranteed non-empty after load_seeds")
+                    .to_vec();
+
+                let infer_start = Instant::now();
+                let directives = onnx.top32_saliency(&base_seed).map_err(io::Error::other)?;
+                total_saliency_ms += infer_start.elapsed().as_secs_f64() * 1000.0;
+                saliency_calls += 1;
+
+                for _ in 0..BANDIT_BATCH_SIZE {
+                    let candidate = mutator.mutate_with_saliency(&base_seed, &directives);
+                    let res = ffi::run_one(&candidate);
+                    total_execs += 1;
+                    batch_cycles = batch_cycles.saturating_add(res.exec_cycles);
+
+                    if res.crashed != 0 {
+                        let _ =
+                            triager.record_crash(&cfg.crashes_dir, res.crash_hash, &candidate)?;
+                    }
+                    if res.new_edge_found != 0 {
+                        batch_new_edges = batch_new_edges.saturating_add(res.new_edge_count);
+                        total_edges += u64::from(res.new_edge_count);
+                        if corpus.len() < cfg.max_corpus {
+                            let _ = corpus.add_seed(candidate);
+                        }
+                    }
+                }
+            }
+        }
+
+        bandit.update(arm, batch_new_edges, batch_cycles);
+
+        if last_report.elapsed() >= STATS_INTERVAL {
+            let avg_saliency_ms = if saliency_calls > 0 {
+                total_saliency_ms / (saliency_calls as f64)
+            } else {
+                0.0
+            };
+            print_fuzz_stats(
+                start.elapsed(),
+                total_execs,
+                total_edges,
+                bandit.pulls(Arm::Havoc),
+                bandit.pulls(Arm::NeuralSaliency),
+                avg_saliency_ms,
+                triager.unique_count(),
+            );
+            last_report = Instant::now();
+        }
+    }
+
+    let avg_saliency_ms = if saliency_calls > 0 {
+        total_saliency_ms / (saliency_calls as f64)
+    } else {
+        0.0
+    };
+    let interrupted = stop_flag.load(Ordering::Relaxed);
+    print_fuzz_stats(
+        start.elapsed(),
+        total_execs,
+        total_edges,
+        bandit.pulls(Arm::Havoc),
+        bandit.pulls(Arm::NeuralSaliency),
+        avg_saliency_ms,
+        triager.unique_count(),
+    );
+
+    if interrupted {
+        println!(
+            "fuzz interrupted by Ctrl+C: total_execs={total_execs} corpus_seeds={} unique_crashes={}",
+            corpus.len(),
+            triager.unique_count()
+        );
+    } else {
+        println!(
+            "fuzz complete: total_execs={total_execs} corpus_seeds={} corpus_bytes={} unique_crashes={}",
+            corpus.len(),
+            corpus.total_bytes(),
+            triager.unique_count()
+        );
+    }
+
+    Ok(())
+}
+
+fn run_saliency_benchmark(
+    onnx: &OnnxSaliencyHandle,
+    seeds: &[Vec<u8>],
+    iters: usize,
+) -> io::Result<()> {
+    if iters == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--bench-saliency must be >= 1",
+        ));
+    }
+
+    // Warm up the ONNX Runtime CPU arena before measuring steady-state latency.
+    for i in 0..3 {
+        let _ = onnx
+            .top32_saliency(&seeds[i % seeds.len()])
+            .map_err(io::Error::other)?;
+    }
+
+    let mut samples_ms = Vec::with_capacity(iters);
+    for i in 0..iters {
+        let seed = &seeds[i % seeds.len()];
+        let t0 = Instant::now();
+        let _ = onnx.top32_saliency(seed).map_err(io::Error::other)?;
+        samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let sum_ms: f64 = samples_ms.iter().sum();
+    let avg_ms = sum_ms / (iters as f64);
+    samples_ms.sort_by(|a, b| a.total_cmp(b));
+    let min_ms = samples_ms[0];
+    let p50_ms = samples_ms[iters / 2];
+    let p95_ms = samples_ms[((iters * 95) / 100).min(iters - 1)];
+    let max_ms = samples_ms[iters - 1];
+
+    println!(
+        "saliency_bench iters={iters} avg_saliency_ms={avg_ms:.3} p50_ms={p50_ms:.3} p95_ms={p95_ms:.3} min_ms={min_ms:.3} max_ms={max_ms:.3} gate_under_5ms={}",
+        avg_ms < 5.0
+    );
+    Ok(())
+}
+
+fn print_fuzz_stats(
+    elapsed: Duration,
+    total_execs: u64,
+    total_edges: u64,
+    havoc_pulls: u64,
+    neural_pulls: u64,
+    avg_saliency_ms: f64,
+    unique_crashes: usize,
+) {
+    let elapsed_sec = elapsed.as_secs_f64();
+    let execs_per_sec = if elapsed_sec > 0.0 {
+        (total_execs as f64) / elapsed_sec
+    } else {
+        0.0
+    };
+    println!(
+        "elapsed_sec={elapsed_sec:.1} execs_per_sec={execs_per_sec:.1} total_edges={total_edges} havoc_pulls={havoc_pulls} neural_pulls={neural_pulls} avg_saliency_ms={avg_saliency_ms:.3} unique_crashes={unique_crashes}"
+    );
+}
+
 /// Loads all deduplicated `*.json` crash records from `crashes_dir` sorted by crash hash.
 fn load_triage_records(crashes_dir: &Path) -> io::Result<Vec<CrashRecord>> {
     if !crashes_dir.exists() {
@@ -400,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_parses_warmup_triage_and_update() {
+    fn test_cli_parses_warmup_fuzz_triage_and_update() {
         let warmup = Cli::try_parse_from([
             "neurofuzz",
             "warmup",
@@ -416,12 +749,54 @@ mod tests {
         .unwrap();
         assert!(matches!(warmup.command, Commands::Warmup { seed: 42, .. }));
 
+        let fuzz = Cli::try_parse_from([
+            "neurofuzz",
+            "fuzz",
+            "--seeds",
+            "../targets/cjson/seeds",
+            "--model",
+            "../models/cjson/reflex.onnx",
+            "--crashes",
+            "../crashes/cjson",
+            "--minutes",
+            "10",
+            "--seed",
+            "42",
+        ])
+        .unwrap();
+        assert!(matches!(
+            fuzz.command,
+            Commands::Fuzz {
+                seed: 42,
+                max_corpus: DEFAULT_MAX_CORPUS_ENTRIES,
+                bench_saliency: None,
+                ..
+            }
+        ));
+
         let triage =
             Cli::try_parse_from(["neurofuzz", "triage", "--crashes", "/tmp/crashes"]).unwrap();
         assert!(matches!(triage.command, Commands::Triage { .. }));
 
         let update = Cli::try_parse_from(["neurofuzz", "update"]).unwrap();
         assert!(matches!(update.command, Commands::Update));
+    }
+
+    #[test]
+    fn test_fuzz_missing_model_returns_helpful_error() {
+        let err = run_fuzz(&FuzzConfig {
+            seeds_dir: PathBuf::from("../targets/cjson/seeds"),
+            model_path: PathBuf::from("/nonexistent/models/cjson/reflex.onnx"),
+            crashes_dir: PathBuf::from("/tmp/neurofuzz_missing_model_crashes"),
+            minutes: 0.1,
+            seed: 42,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            max_corpus: DEFAULT_MAX_CORPUS_ENTRIES,
+            bench_saliency: None,
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("Phase 3"));
     }
 
     #[test]
