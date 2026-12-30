@@ -11,8 +11,8 @@ mod triage;
 mod update;
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +41,10 @@ const BANDIT_BATCH_SIZE: usize = 32;
 const PROFILE_SAMPLE_STRIDE: u64 = 8;
 /// Live status reporting interval during fuzzing and warm-up runs.
 const STATS_INTERVAL: Duration = Duration::from_secs(5);
+/// Exact 7-column CSV schema matching `docs/ARCHITECTURE.md` Section 4.
+const TELEMETRY_CSV_HEADER: &str =
+    "fuzzer_name,target,seed_id,elapsed_sec,total_edges,total_execs,unique_crashes";
+const TELEMETRY_FUZZER_NAME: &str = "neurofuzz";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -116,6 +120,14 @@ enum Commands {
         #[arg(long, default_value_t = DEFAULT_MAX_CORPUS_ENTRIES)]
         max_corpus: usize,
 
+        /// Optional path for 5-second flushed CSV benchmark telemetry.
+        #[arg(long)]
+        telemetry_csv: Option<PathBuf>,
+
+        /// Target identifier written to the `target` column in CSV telemetry.
+        #[arg(long, default_value = "cjson")]
+        target_name: String,
+
         /// Optional latency benchmark mode: run N ONNX top-32 saliency calls on starter seeds and exit.
         #[arg(long)]
         bench_saliency: Option<usize>,
@@ -141,7 +153,56 @@ struct FuzzConfig {
     seed: u64,
     timeout_ms: u32,
     max_corpus: usize,
+    telemetry_csv: Option<PathBuf>,
+    target_name: String,
     bench_saliency: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TelemetryRow<'a> {
+    target: &'a str,
+    seed_id: u64,
+    elapsed_sec: f64,
+    total_edges: u64,
+    total_execs: u64,
+    unique_crashes: usize,
+}
+
+struct TelemetryCsvWriter {
+    writer: BufWriter<File>,
+}
+
+impl TelemetryCsvWriter {
+    fn create(path: &Path) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file = File::create(path)?;
+        let mut writer = BufWriter::new(file);
+        writeln!(writer, "{TELEMETRY_CSV_HEADER}")?;
+        writer.flush()?;
+        Ok(Self { writer })
+    }
+
+    fn write_row(&mut self, row: &TelemetryRow<'_>) -> io::Result<()> {
+        let formatted = format_telemetry_row(row);
+        writeln!(self.writer, "{formatted}")?;
+        self.writer.flush()
+    }
+}
+
+fn format_telemetry_row(row: &TelemetryRow<'_>) -> String {
+    format!(
+        "{TELEMETRY_FUZZER_NAME},{},{},{:.3},{},{},{}",
+        row.target,
+        row.seed_id,
+        row.elapsed_sec,
+        row.total_edges,
+        row.total_execs,
+        row.unique_crashes
+    )
 }
 
 fn main() -> ExitCode {
@@ -176,6 +237,8 @@ fn main() -> ExitCode {
             seed,
             timeout_ms,
             max_corpus,
+            telemetry_csv,
+            target_name,
             bench_saliency,
         } => run_fuzz(&FuzzConfig {
             seeds_dir: seeds,
@@ -185,6 +248,8 @@ fn main() -> ExitCode {
             seed,
             timeout_ms,
             max_corpus,
+            telemetry_csv,
+            target_name,
             bench_saliency,
         }),
         Commands::Triage { crashes } => run_triage(&crashes),
@@ -415,6 +480,16 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         ));
     }
 
+    if cfg.target_name.trim().is_empty() || cfg.target_name.contains([',', '\n', '\r']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--target-name must be a non-empty string without commas or newlines, got `{}`",
+                cfg.target_name
+            ),
+        ));
+    }
+
     let mut corpus = Corpus::load_seeds(&cfg.seeds_dir)?;
     let onnx = OnnxSaliencyHandle::load(&cfg.model_path).map_err(io::Error::other)?;
 
@@ -431,6 +506,11 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
             ),
         ));
     }
+
+    let mut telemetry = match cfg.telemetry_csv.as_deref() {
+        Some(path) => Some(TelemetryCsvWriter::create(path)?),
+        None => None,
+    };
 
     let init_rc = ffi::init_engine(cfg.timeout_ms);
     if init_rc != 0 {
@@ -551,13 +631,14 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         bandit.update(arm, batch_new_edges, batch_cycles);
 
         if last_report.elapsed() >= STATS_INTERVAL {
+            let elapsed = start.elapsed();
             let avg_saliency_ms = if saliency_calls > 0 {
                 total_saliency_ms / (saliency_calls as f64)
             } else {
                 0.0
             };
             print_fuzz_stats(
-                start.elapsed(),
+                elapsed,
                 total_execs,
                 total_edges,
                 bandit.pulls(Arm::Havoc),
@@ -565,10 +646,21 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
                 avg_saliency_ms,
                 triager.unique_count(),
             );
+            if let Some(csv) = telemetry.as_mut() {
+                csv.write_row(&TelemetryRow {
+                    target: &cfg.target_name,
+                    seed_id: cfg.seed,
+                    elapsed_sec: elapsed.as_secs_f64(),
+                    total_edges,
+                    total_execs,
+                    unique_crashes: triager.unique_count(),
+                })?;
+            }
             last_report = Instant::now();
         }
     }
 
+    let final_elapsed = start.elapsed();
     let avg_saliency_ms = if saliency_calls > 0 {
         total_saliency_ms / (saliency_calls as f64)
     } else {
@@ -576,7 +668,7 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
     };
     let interrupted = stop_flag.load(Ordering::Relaxed);
     print_fuzz_stats(
-        start.elapsed(),
+        final_elapsed,
         total_execs,
         total_edges,
         bandit.pulls(Arm::Havoc),
@@ -584,6 +676,16 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         avg_saliency_ms,
         triager.unique_count(),
     );
+    if let Some(csv) = telemetry.as_mut() {
+        csv.write_row(&TelemetryRow {
+            target: &cfg.target_name,
+            seed_id: cfg.seed,
+            elapsed_sec: final_elapsed.as_secs_f64(),
+            total_edges,
+            total_execs,
+            unique_crashes: triager.unique_count(),
+        })?;
+    }
 
     if interrupted {
         println!(
@@ -749,7 +851,7 @@ mod tests {
         .unwrap();
         assert!(matches!(warmup.command, Commands::Warmup { seed: 42, .. }));
 
-        let fuzz = Cli::try_parse_from([
+        let fuzz_default = Cli::try_parse_from([
             "neurofuzz",
             "fuzz",
             "--seeds",
@@ -764,15 +866,52 @@ mod tests {
             "42",
         ])
         .unwrap();
-        assert!(matches!(
-            fuzz.command,
+        match fuzz_default.command {
             Commands::Fuzz {
-                seed: 42,
-                max_corpus: DEFAULT_MAX_CORPUS_ENTRIES,
-                bench_saliency: None,
+                seed,
+                max_corpus,
+                telemetry_csv,
+                target_name,
+                bench_saliency,
                 ..
+            } => {
+                assert_eq!(seed, 42);
+                assert_eq!(max_corpus, DEFAULT_MAX_CORPUS_ENTRIES);
+                assert!(telemetry_csv.is_none());
+                assert_eq!(target_name, "cjson");
+                assert!(bench_saliency.is_none());
             }
-        ));
+            _ => panic!("expected Commands::Fuzz"),
+        }
+
+        let fuzz_csv = Cli::try_parse_from([
+            "neurofuzz",
+            "fuzz",
+            "--seeds",
+            "../targets/zlib/seeds",
+            "--model",
+            "../models/zlib/reflex.onnx",
+            "--crashes",
+            "../crashes/zlib",
+            "--minutes",
+            "5",
+            "--telemetry-csv",
+            "/tmp/nf_zlib.csv",
+            "--target-name",
+            "zlib",
+        ])
+        .unwrap();
+        match fuzz_csv.command {
+            Commands::Fuzz {
+                telemetry_csv,
+                target_name,
+                ..
+            } => {
+                assert_eq!(telemetry_csv, Some(PathBuf::from("/tmp/nf_zlib.csv")));
+                assert_eq!(target_name, "zlib");
+            }
+            _ => panic!("expected Commands::Fuzz"),
+        }
 
         let triage =
             Cli::try_parse_from(["neurofuzz", "triage", "--crashes", "/tmp/crashes"]).unwrap();
@@ -780,6 +919,54 @@ mod tests {
 
         let update = Cli::try_parse_from(["neurofuzz", "update"]).unwrap();
         assert!(matches!(update.command, Commands::Update));
+    }
+
+    #[test]
+    fn test_telemetry_csv_header_and_row_format() {
+        assert_eq!(TELEMETRY_CSV_HEADER.split(',').count(), 7);
+        assert_eq!(
+            TELEMETRY_CSV_HEADER,
+            "fuzzer_name,target,seed_id,elapsed_sec,total_edges,total_execs,unique_crashes"
+        );
+
+        let dir = unique_temp_dir("telemetry");
+        let csv_path = dir.join("nested").join("nf_test.csv");
+
+        {
+            let mut writer = TelemetryCsvWriter::create(&csv_path).unwrap();
+            writer
+                .write_row(&TelemetryRow {
+                    target: "cjson",
+                    seed_id: 42,
+                    elapsed_sec: 5.012,
+                    total_edges: 148,
+                    total_execs: 150_000,
+                    unique_crashes: 0,
+                })
+                .unwrap();
+            writer
+                .write_row(&TelemetryRow {
+                    target: "zlib",
+                    seed_id: 7,
+                    elapsed_sec: 10.5,
+                    total_edges: 274,
+                    total_execs: 320_000,
+                    unique_crashes: 1,
+                })
+                .unwrap();
+        }
+
+        let content = fs::read_to_string(&csv_path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], TELEMETRY_CSV_HEADER);
+        assert_eq!(lines[1], "neurofuzz,cjson,42,5.012,148,150000,0");
+        assert_eq!(lines[2], "neurofuzz,zlib,7,10.500,274,320000,1");
+        for line in &lines {
+            assert_eq!(line.split(',').count(), 7);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -792,6 +979,8 @@ mod tests {
             seed: 42,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             max_corpus: DEFAULT_MAX_CORPUS_ENTRIES,
+            telemetry_csv: None,
+            target_name: "cjson".to_string(),
             bench_saliency: None,
         })
         .unwrap_err();
