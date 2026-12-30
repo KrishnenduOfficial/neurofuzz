@@ -6,9 +6,9 @@
 
 ## 1. Current Status
 - **Active Phase:** Phase 6 — Documentation, Release Packaging & Final Verification
-- **Current Task:** `P6-T1` (Not Started)
-- **Last Completed Task:** `P5-T4` (DuckDB Parquet analyzer `modal_jobs/analyze_results.py` + 3-target 3-seed 30-min Modal benchmark exit gate passed across `cjson`, `zlib`, `libpng`)
-- **CI/CD Status:** Pending PR CI on `feat/p5-t4-duckdb-analytics` -> `main` (`ubuntu-24.04`)
+- **Current Task:** `P6-T2` (Not Started)
+- **Last Completed Task:** `P6-T1` (End-to-end CLI integration tests in `rust_core/tests/cli_integration.rs` + v1.0 security & `strace` offline audit in `docs/SECURITY_AUDIT.md`)
+- **CI/CD Status:** Pending PR CI on `feat/p6-t1-integration-security` -> `main` (`ubuntu-24.04`)
 - **Blockers:** None
 
 ---
@@ -22,14 +22,14 @@
 | **Phase 3** | Brain 1 (The Reflex) Training, Evaluation, and ONNX Export | **Complete** (`P3-T1`–`P3-T4`) | Macro-F1 >= 0.55, Accuracy >= 90%, `reflex.onnx` < 20 MB, numerical grad check passes |
 | **Phase 4** | Native C++ ONNX Saliency and Rust UCB1 Bandit Scheduler | **Complete** (`P4-T1`–`P4-T4`) | C++ top-32 saliency < 5ms/batch on CPU; Bandit shifts to neural arm on stall; 10-min `fuzz` clean |
 | **Phase 5** | Multi-Seed Modal Benchmarking and DuckDB Analytics | **Complete** (`P5-T1`–`P5-T4`) | Multi-seed NeuroFuzz vs. AFL++ on `cJSON`, `zlib`, `libpng` completes; DuckDB plots generated |
-| **Phase 6** | Final Testing, Documentation, and v1.0.0 Release | **In Progress** (`P6-T1` next) | All `docs/SPEC.md` Section 5 criteria verified; `v1.0.0` tagged with green CI |
+| **Phase 6** | Final Testing, Documentation, and v1.0.0 Release | **In Progress** (`P6-T1` done, `P6-T2` next) | All `docs/SPEC.md` Section 5 criteria verified; `v1.0.0` tagged with green CI |
 
 ---
 
 ## 3. Next Immediate Action
-- **Task ID:** `P6-T1`
+- **Task ID:** `P6-T2`
 - **Task File:** `docs/tasks/PHASE-6-TASKS.md`
-- **Goal:** Begin Phase 6 documentation, benchmark report integration into `README.md`, and v1.0 release polish.
+- **Goal:** Write complete `README.md` (architecture, WSL2 setup, CLI quickstart, Phase 5 DuckDB benchmark results, security guarantee, license) and Keep a Changelog `CHANGELOG.md` for `v1.0.0`.
 
 ---
 
@@ -68,3 +68,4 @@
 | 2026-12-30 | `P5-T2` | Added `--telemetry-csv` and `--target-name` flags plus `TelemetryCsvWriter` to `neurofuzz fuzz` in `rust_core/src/main.rs` (flushing 7-column schema every 5s and on exit) and added CSV formatting unit tests. | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `NEUROFUZZ_TARGET=cjson cargo test -j 2` (31/31 passed in 0.46s); 10.8s release smoke wrote 7-column header + 3 flushed rows (`153` edges, `430,305` execs) | 032aad5 |
 | 2026-12-30 | `P5-T3` | Pinned `pyarrow==27.0.0`, `duckdb==2.0.1`, `matplotlib==3.11.2` in `modal_jobs/requirements.txt` and implemented `modal_jobs/bench_afl_vs_nf.py` pre-compiling all 3 targets for NeuroFuzz and AFL++ persistent mode (`__AFL_LOOP(10000)`) with parallel `.starmap()` Parquet export. | `python3 -m py_compile modal_jobs/bench_afl_vs_nf.py`; 5-min `cjson` Modal dry run (`ap-DJawqqYNtRR7BU6Dg8iPpI`): `neurofuzz_seed0.parquet` (`60` rows, `267` edges, `8,409,921` execs) & `aflpp_seed0.parquet` (`49` rows, `163` edges, `3,775,010` execs) | 7f3bf07 |
 | 2026-12-31 | `P5-T4` | Implemented DuckDB Parquet analyzer and headless Matplotlib coverage plotter (`modal_jobs/analyze_results.py`), added unit tests (`py_ml/tests/test_analyze_results.py`), wired `modal_jobs/requirements.txt` into `python-ml-ci`, trained `zlib`/`libpng` Brain 1 models, and completed the 18-trial 30-min Modal benchmark exit gate (`ap-uXxcJxB0FKFyvb7SByYKVu`). | `pytest -v` (15/15 passed); Modal 3-seed 30-min medians — `cjson`: NF `267.0` (`26.5k/s`) vs AFL++ `165.0` (`13.2k/s`), `zlib`: NF `304.0` (`26.7k/s`) vs AFL++ `323.0` (`11.8k/s`), `libpng`: NF `355.0` (`26.2k/s`) vs AFL++ `379.0` (`11.8k/s`); generated `summary_table.md/csv` and all 3 `coverage_<target>.png` plots | af43d16 |
+| 2026-12-31 | `P6-T1` | Added 4 end-to-end CLI integration tests (`update`, `warmup`, `triage`, missing-model `fuzz`) in `rust_core/tests/cli_integration.rs` and documented the v1.0 offline `strace`, `ffi.rs` unsafe-isolation, C++ exception-trap, and target timeout/memory audit in `docs/SECURITY_AUDIT.md`. | `cargo fmt --check`, `NEUROFUZZ_TARGET=cjson cargo clippy --all-targets -- -D warnings`, `NEUROFUZZ_TARGET=cjson cargo test -j 2` (31/31 unit + 4/4 integration passed); `strace -e trace=network` confirmed 0 network syscalls across `update`, `warmup`, and `fuzz` | 42f4255 |
