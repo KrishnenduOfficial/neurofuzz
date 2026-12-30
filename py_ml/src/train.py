@@ -1,8 +1,8 @@
 """Training and validation pipeline for NeuroFuzz Brain 1 (The Reflex).
 
 Loads preprocessed `dataset.npz` from `P3-T1`, trains `ReflexSurrogate` with
-clamped class-weighted `BCEWithLogitsLoss` and `AdamW`, evaluates validation
-Accuracy, Micro-F1, and Macro-F1, and writes `reflex_weights.pt` + `metrics.json`.
+clamped class-weighted `BCEWithLogitsLoss`, `AdamW`, and cosine LR decay, evaluates
+validation Accuracy, Micro-F1, and Macro-F1, and writes `reflex_weights.pt` + `metrics.json`.
 """
 
 from __future__ import annotations
@@ -25,6 +25,8 @@ from src.model import ReflexSurrogate
 DEFAULT_EPOCHS = 50
 DEFAULT_BATCH_SIZE = 64
 DEFAULT_LR = 1e-3
+DEFAULT_WEIGHT_DECAY = 1e-2
+DEFAULT_DROPOUT = 0.0
 DEFAULT_SEED = 42
 POS_WEIGHT_MIN = 1.0
 POS_WEIGHT_MAX = 20.0
@@ -44,7 +46,7 @@ def compute_pos_weight(
     min_weight: float = POS_WEIGHT_MIN,
     max_weight: float = POS_WEIGHT_MAX,
 ) -> torch.Tensor:
-    """Compute per-edge pos_weight = (num_neg / max(num_pos, 1)) clamped to [1.0, 20.0]."""
+    """Compute per-edge pos_weight = (num_neg / max(num_pos, 1)) clamped to [min_weight, max_weight]."""
     if y_train.ndim != 2 or y_train.shape[0] == 0:
         raise ValueError(f"Expected non-empty 2D Y_train, got shape {y_train.shape}")
 
@@ -59,25 +61,25 @@ def compute_pos_weight(
 @torch.no_grad()
 def evaluate_model(
     model: nn.Module,
-    x_val: np.ndarray,
-    y_val: np.ndarray,
+    x_data: np.ndarray,
+    y_data: np.ndarray,
     criterion: nn.Module,
     device: torch.device,
     batch_size: int = 256,
 ) -> dict[str, float]:
-    """Evaluate validation loss, element-wise accuracy, Micro-F1, and Macro-F1."""
+    """Evaluate loss, element-wise accuracy, Micro-F1, and Macro-F1."""
     model.eval()
-    val_ds = TensorDataset(
-        torch.from_numpy(x_val.astype(np.float32, copy=False)),
-        torch.from_numpy(y_val.astype(np.float32, copy=False)),
+    eval_ds = TensorDataset(
+        torch.from_numpy(x_data.astype(np.float32, copy=False)),
+        torch.from_numpy(y_data.astype(np.float32, copy=False)),
     )
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
+    eval_loader = DataLoader(eval_ds, batch_size=batch_size, shuffle=False)
 
     total_loss = 0.0
     total_examples = 0
     pred_chunks: list[np.ndarray] = []
 
-    for xb, yb in val_loader:
+    for xb, yb in eval_loader:
         xb = xb.to(device)
         yb = yb.to(device)
         logits = model(xb)
@@ -88,7 +90,7 @@ def evaluate_model(
         pred_chunks.append(preds)
 
     y_pred = np.concatenate(pred_chunks, axis=0)
-    y_true = (y_val != 0).astype(np.uint8)
+    y_true = (y_data != 0).astype(np.uint8)
 
     val_loss = total_loss / max(total_examples, 1)
     test_accuracy = float((y_pred == y_true).mean())
@@ -110,6 +112,9 @@ def train_reflex(
     batch_size: int = DEFAULT_BATCH_SIZE,
     lr: float = DEFAULT_LR,
     seed: int = DEFAULT_SEED,
+    max_pos_weight: float = POS_WEIGHT_MAX,
+    weight_decay: float = DEFAULT_WEIGHT_DECAY,
+    dropout: float = DEFAULT_DROPOUT,
     device_override: str | None = None,
 ) -> dict[str, float | int | str]:
     """Train ReflexSurrogate on `dataset.npz` and persist `reflex_weights.pt` + `metrics.json`."""
@@ -119,6 +124,8 @@ def train_reflex(
         raise ValueError(f"batch_size must be positive, got {batch_size}")
     if lr <= 0.0:
         raise ValueError(f"lr must be positive, got {lr}")
+    if max_pos_weight < POS_WEIGHT_MIN:
+        raise ValueError(f"max_pos_weight must be >= {POS_WEIGHT_MIN}, got {max_pos_weight}")
     if not dataset_path.is_file():
         raise FileNotFoundError(f"Dataset file not found: {dataset_path}")
 
@@ -141,11 +148,21 @@ def train_reflex(
     model = ReflexSurrogate(
         num_active_edges=num_active_edges,
         input_len=input_len,
+        dropout=dropout,
     ).to(device)
 
-    pos_weight = compute_pos_weight(y_train).to(device)
+    pos_weight = compute_pos_weight(
+        y_train,
+        min_weight=POS_WEIGHT_MIN,
+        max_weight=max_pos_weight,
+    ).to(device)
     criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer,
+        T_max=epochs,
+        eta_min=lr * 0.01,
+    )
 
     train_ds = TensorDataset(
         torch.from_numpy(x_train),
@@ -184,8 +201,18 @@ def train_reflex(
             running_loss += float(loss.item()) * xb.shape[0]
             seen += int(xb.shape[0])
 
+        scheduler.step()
         train_loss = running_loss / max(seen, 1)
         val_metrics = evaluate_model(model, x_val, y_val, criterion, device)
+
+        if epoch == 1 or epoch % 10 == 0 or epoch == epochs:
+            cur_lr = optimizer.param_groups[0]["lr"]
+            print(
+                f"      epoch={epoch:3d}/{epochs} lr={cur_lr:.2e} "
+                f"train_loss={train_loss:.4f} val_loss={val_metrics['val_loss']:.4f} "
+                f"acc={val_metrics['test_accuracy']:.4f} macro_f1={val_metrics['macro_f1']:.4f}",
+                flush=True,
+            )
 
         # Rank checkpoints primarily by Macro-F1, breaking ties by lower validation loss.
         score = (val_metrics["macro_f1"], -val_metrics["val_loss"])
@@ -199,6 +226,10 @@ def train_reflex(
 
     elapsed_sec = time.perf_counter() - start_time
     assert best_state_dict is not None
+
+    # Measure best checkpoint's train Macro-F1 for overfitting diagnostics.
+    model.load_state_dict({k: v.to(device) for k, v in best_state_dict.items()})
+    train_eval = evaluate_model(model, x_train, y_train, criterion, device)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     weights_path = out_dir / "reflex_weights.pt"
@@ -217,10 +248,14 @@ def train_reflex(
         "test_accuracy": float(best_metrics["test_accuracy"]),
         "micro_f1": float(best_metrics["micro_f1"]),
         "macro_f1": float(best_metrics["macro_f1"]),
+        "train_macro_f1": float(train_eval["macro_f1"]),
         "val_loss": float(best_metrics["val_loss"]),
         "train_loss": float(best_metrics["train_loss"]),
         "best_epoch": int(best_epoch),
         "epochs": int(epochs),
+        "max_pos_weight": float(max_pos_weight),
+        "weight_decay": float(weight_decay),
+        "dropout": float(dropout),
         "num_train": int(x_train.shape[0]),
         "num_val": int(x_val.shape[0]),
         "num_active_edges": int(num_active_edges),
@@ -268,6 +303,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"AdamW learning rate (default: {DEFAULT_LR}).",
     )
     parser.add_argument(
+        "--max-pos-weight",
+        type=float,
+        default=POS_WEIGHT_MAX,
+        help=f"Upper clamp for per-edge BCE pos_weight (default: {POS_WEIGHT_MAX}).",
+    )
+    parser.add_argument(
+        "--weight-decay",
+        type=float,
+        default=DEFAULT_WEIGHT_DECAY,
+        help=f"AdamW weight decay (default: {DEFAULT_WEIGHT_DECAY}).",
+    )
+    parser.add_argument(
+        "--dropout",
+        type=float,
+        default=DEFAULT_DROPOUT,
+        help=f"Train-only dropout on fc1 hidden layer (default: {DEFAULT_DROPOUT}).",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=DEFAULT_SEED,
@@ -285,13 +338,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         batch_size=args.batch_size,
         lr=args.lr,
         seed=args.seed,
+        max_pos_weight=args.max_pos_weight,
+        weight_decay=args.weight_decay,
+        dropout=args.dropout,
     )
     print(
         f"Training complete (device={metrics['device']}, epochs={metrics['epochs']}, "
         f"best_epoch={metrics['best_epoch']}, params={metrics['param_count']:,}): "
         f"test_accuracy={metrics['test_accuracy']:.4f}, "
         f"micro_f1={metrics['micro_f1']:.4f}, "
-        f"macro_f1={metrics['macro_f1']:.4f}"
+        f"macro_f1={metrics['macro_f1']:.4f}, "
+        f"train_macro_f1={metrics['train_macro_f1']:.4f}"
     )
     return 0
 

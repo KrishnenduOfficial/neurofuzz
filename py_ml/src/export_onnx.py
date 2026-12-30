@@ -55,23 +55,52 @@ class ReflexSaliencyExport(nn.Module):
         s = self.surrogate
 
         # --- Forward pass ---
-        h0 = input_bytes.unsqueeze(1)  # [B, 1, 1024]
-        z1 = s.conv1(h0)               # [B, 32, 256]
+        h0 = input_bytes.unsqueeze(1)                                  # [B, 1, 1024]
+        z1 = s.conv1(h0)                                               # [B, 64, 512]
         a1 = torch.relu(z1)
-        z2 = s.conv2(a1)               # [B, 64, 64]
+        z2 = s.conv2(a1)                                               # [B, 128, 256]
         a2 = torch.relu(z2)
-        flat = a2.flatten(start_dim=1) # [B, 4096]
-        z3 = s.fc1(flat)               # [B, 512]
+        z3 = s.conv3(a2)                                               # [B, 256, 64]
         a3 = torch.relu(z3)
-        logits = s.fc2(a3)             # [B, K]
+        coarse = a3.reshape(-1, 256, 16, 4).mean(dim=3).flatten(1)     # [B, 4096]
+        g_mean = a3.mean(dim=2)                                        # [B, 256]
+        g_max = torch.amax(a3, dim=2)                                  # [B, 256]
+        feat = torch.cat([coarse, g_mean, g_max], dim=1)               # [B, 4608]
+        z4 = s.fc1(feat)                                               # [B, 416]
+        a4 = torch.relu(z4)
+        logits = s.fc2(a4)                                             # [B, K]
         edge_probs = torch.sigmoid(logits)
 
         # --- Exact analytical backward pass for d(sum(edge_probs)) / d(input_bytes) ---
         d_logits = edge_probs * (1.0 - edge_probs)
-        d_a3 = torch.matmul(d_logits, s.fc2.weight)
+        d_a4 = torch.matmul(d_logits, s.fc2.weight)
+        d_z4 = d_a4 * (z4 > 0).to(d_a4.dtype)
+        d_feat = torch.matmul(d_z4, s.fc1.weight)
+
+        d_coarse = d_feat[:, :4096]
+        d_g_mean = d_feat[:, 4096:4352]
+        d_g_max = d_feat[:, 4352:]
+
+        d_a3_coarse = (
+            d_coarse.reshape(-1, 256, 16, 1)
+            .expand(-1, 256, 16, 4)
+            .reshape(-1, 256, 64)
+            / 4.0
+        )
+        d_a3_mean = d_g_mean.unsqueeze(2) / 64.0
+        max_mask = (a3 == g_max.unsqueeze(2)).to(d_a4.dtype)
+        max_mask = max_mask / max_mask.sum(dim=2, keepdim=True)
+        d_a3_max = d_g_max.unsqueeze(2) * max_mask
+
+        d_a3 = d_a3_coarse + d_a3_mean + d_a3_max
         d_z3 = d_a3 * (z3 > 0).to(d_a3.dtype)
-        d_flat = torch.matmul(d_z3, s.fc1.weight)
-        d_a2 = d_flat.reshape(-1, 64, 64)
+        d_a2 = F.conv_transpose1d(
+            d_z3,
+            s.conv3.weight,
+            bias=None,
+            stride=s.conv3.stride[0],
+            padding=s.conv3.padding[0],
+        )
         d_z2 = d_a2 * (z2 > 0).to(d_a2.dtype)
         d_a1 = F.conv_transpose1d(
             d_z2,
@@ -88,7 +117,7 @@ class ReflexSaliencyExport(nn.Module):
             stride=s.conv1.stride[0],
             padding=s.conv1.padding[0],
         )
-        input_grads = d_h0.squeeze(1)  # [B, 1024]
+        input_grads = d_h0.squeeze(1)                                  # [B, 1024]
 
         return edge_probs, input_grads
 
@@ -154,8 +183,6 @@ def export_surrogate_to_onnx(
         },
     }
 
-    # Prefer the classic TorchScript exporter when available so opset 17 emits a
-    # single self-contained .onnx file without requiring optional onnxscript.
     sig = inspect.signature(torch.onnx.export)
     if "dynamo" in sig.parameters:
         export_kwargs["dynamo"] = False
@@ -163,7 +190,6 @@ def export_surrogate_to_onnx(
     with torch.no_grad():
         torch.onnx.export(exporter, (dummy_input,), str(out_path), **export_kwargs)
 
-    # Validate ONNX graph integrity immediately after export.
     onnx.checker.check_model(str(out_path))
 
     size_bytes = out_path.stat().st_size
