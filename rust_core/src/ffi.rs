@@ -1,6 +1,10 @@
 #![allow(dead_code)]
 
+use std::ffi::{c_char, CString};
+use std::path::Path;
+
 pub const BITMAP_SIZE: usize = 65_536;
+pub const TOP_K_SALIENCY: usize = 32;
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
@@ -13,12 +17,95 @@ pub struct NfExecResult {
     pub crash_hash: u64,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct NfSaliencyDirective {
+    pub byte_offset: u16,
+    pub direction: i8,
+    pub reserved: u8,
+}
+
 extern "C" {
     fn nf_bitmap_diff_avx2(global_map: *mut u8, current_map: *const u8) -> u32;
     fn nf_read_rdtscp() -> u64;
     fn nf_engine_init(timeout_ms: u32) -> i32;
     fn nf_engine_run_one(data: *const u8, len: usize) -> NfExecResult;
     fn nf_engine_get_current_bitmap() -> *const u8;
+
+    fn nf_onnx_load(model_path: *const c_char) -> i32;
+    fn nf_onnx_top32_saliency(
+        input_data: *const u8,
+        input_len: usize,
+        out_directives: *mut NfSaliencyDirective,
+    ) -> i32;
+    fn nf_onnx_unload();
+}
+
+/// Safe RAII handle wrapping the native C++ ONNX Runtime Brain 1 saliency session.
+#[derive(Debug)]
+pub struct OnnxSaliencyHandle {
+    _private: (),
+}
+
+impl OnnxSaliencyHandle {
+    /// Loads a combined forward + input-gradient `reflex.onnx` model via C++ ONNX Runtime.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let path_str = path.to_str().ok_or_else(|| {
+            format!(
+                "ONNX model path `{}` contains invalid UTF-8",
+                path.display()
+            )
+        })?;
+        let c_path = CString::new(path_str).map_err(|err| {
+            format!(
+                "ONNX model path `{}` contains an interior NUL byte: {err}",
+                path.display()
+            )
+        })?;
+
+        // SAFETY: `c_path` is a valid NUL-terminated C string; `nf_onnx_load` catches all C++
+        // exceptions internally and returns 0 on success or -1 on failure.
+        let rc = unsafe { nf_onnx_load(c_path.as_ptr()) };
+        if rc == 0 {
+            Ok(Self { _private: () })
+        } else {
+            Err(format!(
+                "failed to load ONNX model `{}` (nf_onnx_load returned {rc})",
+                path.display()
+            ))
+        }
+    }
+
+    /// Computes the top-32 most salient byte offsets and gradient signs for `input`.
+    pub fn top32_saliency(
+        &self,
+        input: &[u8],
+    ) -> Result<[NfSaliencyDirective; TOP_K_SALIENCY], String> {
+        let mut directives = [NfSaliencyDirective::default(); TOP_K_SALIENCY];
+        let ptr = if input.is_empty() {
+            std::ptr::null()
+        } else {
+            input.as_ptr()
+        };
+
+        // SAFETY: `ptr` is either null with `len == 0` or valid for `input.len()` readable bytes,
+        // and `directives` is a valid mutable array of exactly 32 `NfSaliencyDirective` structs.
+        let count = unsafe { nf_onnx_top32_saliency(ptr, input.len(), directives.as_mut_ptr()) };
+        if count == TOP_K_SALIENCY as i32 {
+            Ok(directives)
+        } else {
+            Err(format!(
+                "nf_onnx_top32_saliency failed (returned {count}, expected {TOP_K_SALIENCY})"
+            ))
+        }
+    }
+}
+
+impl Drop for OnnxSaliencyHandle {
+    fn drop(&mut self) {
+        // SAFETY: `nf_onnx_unload` safely resets the C++ `Ort::Session` without throwing.
+        unsafe { nf_onnx_unload() };
+    }
 }
 
 /// Compares `current_map` against `global_map`, merges newly discovered edges into
@@ -80,6 +167,7 @@ mod tests {
 
     // Serialize tests that touch process-global coverage bitmaps and signal handlers.
     static ENGINE_LOCK: Mutex<()> = Mutex::new(());
+    static ONNX_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_read_rdtscp_monotonic() {
@@ -195,30 +283,10 @@ mod tests {
         assert_eq!(bitmap_diff_avx2(&mut global_map, &current_map), 0);
     }
 
-    #[repr(C)]
-    #[derive(Debug, Default, Copy, Clone)]
-    struct TestSaliencyDirective {
-        byte_offset: u16,
-        direction: i8,
-        reserved: u8,
-    }
-
-    extern "C" {
-        fn nf_onnx_load(model_path: *const std::ffi::c_char) -> i32;
-        fn nf_onnx_top32_saliency(
-            input_data: *const u8,
-            input_len: usize,
-            out_directives: *mut TestSaliencyDirective,
-        ) -> i32;
-        fn nf_onnx_unload();
-    }
-
-    static ONNX_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn test_onnx_load_nonexistent_and_error_guards() {
         let _guard = ONNX_LOCK.lock().unwrap();
-        let mut directives = [TestSaliencyDirective::default(); 32];
+        let mut directives = [NfSaliencyDirective::default(); TOP_K_SALIENCY];
 
         unsafe {
             nf_onnx_unload();
@@ -227,12 +295,10 @@ mod tests {
                 nf_onnx_load(c"/nonexistent/neurofuzz_missing.onnx".as_ptr()),
                 -1
             );
-            // Calling saliency before any model is loaded must return -1 safely.
             assert_eq!(
                 nf_onnx_top32_saliency(b"{}".as_ptr(), 2, directives.as_mut_ptr()),
                 -1
             );
-            // Null output buffer must return -1 safely.
             assert_eq!(
                 nf_onnx_top32_saliency(b"{}".as_ptr(), 2, std::ptr::null_mut()),
                 -1
@@ -242,38 +308,39 @@ mod tests {
     }
 
     #[test]
-    fn test_onnx_top32_saliency_local_reflex_if_present() {
+    fn test_onnx_handle_rejects_missing_and_interior_nul_paths() {
         let _guard = ONNX_LOCK.lock().unwrap();
-        let model_path = std::path::Path::new("../models/cjson/reflex.onnx");
+
+        let missing = OnnxSaliencyHandle::load(Path::new("/nonexistent/neurofuzz_missing.onnx"));
+        assert!(missing.is_err());
+
+        let nul_path = OnnxSaliencyHandle::load(Path::new("bad\0model.onnx"));
+        assert!(nul_path.is_err());
+        assert!(nul_path.unwrap_err().contains("NUL"));
+    }
+
+    #[test]
+    fn test_onnx_handle_top32_saliency_local_reflex_if_present() {
+        let _guard = ONNX_LOCK.lock().unwrap();
+        let model_path = Path::new("../models/cjson/reflex.onnx");
         if !model_path.is_file() {
             return;
         }
 
-        let c_path = std::ffi::CString::new(model_path.to_str().unwrap()).unwrap();
-        let mut directives = [TestSaliencyDirective::default(); 32];
+        let handle = OnnxSaliencyHandle::load(model_path).expect("local reflex.onnx should load");
+        let empty_dirs = handle
+            .top32_saliency(&[])
+            .expect("empty input should zero-pad safely");
+        assert_eq!(empty_dirs.len(), TOP_K_SALIENCY);
+
         let sample = br#"{"key": [1, 2, 3], "ok": true}"#;
-
-        unsafe {
-            assert_eq!(nf_onnx_load(c_path.as_ptr()), 0);
-            // Empty input must safely zero-pad and return 32 directives.
-            assert_eq!(
-                nf_onnx_top32_saliency(std::ptr::null(), 0, directives.as_mut_ptr()),
-                32
-            );
-
-            let t0 = std::time::Instant::now();
-            let count =
-                nf_onnx_top32_saliency(sample.as_ptr(), sample.len(), directives.as_mut_ptr());
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            assert_eq!(count, 32);
-
-            for d in &directives {
-                assert!(d.byte_offset < 1024);
-                assert!(d.direction == 1 || d.direction == -1);
-                assert_eq!(d.reserved, 0);
-            }
-            eprintln!("Local reflex.onnx top-32 saliency single-call latency: {elapsed_ms:.3} ms");
-            nf_onnx_unload();
+        let directives = handle
+            .top32_saliency(sample)
+            .expect("top32_saliency should succeed");
+        for d in &directives {
+            assert!(d.byte_offset < 1024);
+            assert!(d.direction == 1 || d.direction == -1);
+            assert_eq!(d.reserved, 0);
         }
     }
 }
