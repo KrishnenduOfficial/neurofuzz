@@ -23,6 +23,25 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nasm clang cmake build-essential
 
+      - name: Cache ONNX Runtime C++ (Linux x64 v1.32.0)
+        id: cache-ort
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/opt/onnxruntime-linux-x64-1.32.0
+          key: ort-linux-x64-1.32.0
+
+      - name: Install ONNX Runtime C++ (Linux x64 v1.32.0)
+        run: |
+          ORT_VER="1.32.0"
+          ORT_DIR="$HOME/.local/opt/onnxruntime-linux-x64-${ORT_VER}"
+          if [ ! -f "${ORT_DIR}/lib/libonnxruntime.so" ]; then
+            mkdir -p "$HOME/.local/opt"
+            curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz" -o /tmp/ort.tgz
+            tar -xzf /tmp/ort.tgz -C "$HOME/.local/opt"
+            rm -f /tmp/ort.tgz
+          fi
+          echo "ORT_ROOT=${ORT_DIR}" >> "$GITHUB_ENV"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
