@@ -6,9 +6,9 @@
 
 ## 1. Current Status
 - **Active Phase:** Phase 5 — Multi-Target Benchmarking & Release Polish
-- **Current Task:** `P5-T1` (Not Started)
-- **Last Completed Task:** `P4-T4` (`neurofuzz fuzz` CLI subcommand; Phase 4 Exit Gate passed: `avg_saliency_ms=3.477 ms`, 10-min `cJSON` run `13,445,089` execs, Peak RSS `55.9 MB`, `0` socket messages)
-- **CI/CD Status:** Pending PR CI on `feat/p4-t4-fuzz-cli` -> `main` (`ubuntu-24.04`)
+- **Current Task:** `P5-T2` (Not Started)
+- **Last Completed Task:** `P5-T1` (Vendored `zlib v1.4` and `libpng v1.6.59` harnesses + starter seeds; `NEUROFUZZ_TARGET` selector in `rust_core/build.rs`; verified all 3 targets)
+- **CI/CD Status:** Pending PR CI on `feat/p5-t1-zlib-libpng-targets` -> `main` (`ubuntu-24.04`)
 - **Blockers:** None
 
 ---
@@ -21,15 +21,15 @@
 | **Phase 2** | Baseline Polyglot Fuzzing Engine and Warm-Up Pipeline | **Complete** (`P2-T1`–`P2-T4`) | `neurofuzz warmup` runs at >= 2,000 execs/sec on `cJSON` (< 2GB RAM), yields >= 1,000 pairs |
 | **Phase 3** | Brain 1 (The Reflex) Training, Evaluation, and ONNX Export | **Complete** (`P3-T1`–`P3-T4`) | Macro-F1 >= 0.55, Accuracy >= 90%, `reflex.onnx` < 20 MB, numerical grad check passes |
 | **Phase 4** | Native C++ ONNX Saliency and Rust UCB1 Bandit Scheduler | **Complete** (`P4-T1`–`P4-T4`) | C++ top-32 saliency < 5ms/batch on CPU; Bandit shifts to neural arm on stall; 10-min `fuzz` clean |
-| **Phase 5** | Multi-Seed Modal Benchmarking and DuckDB Analytics | **In Progress** (`P5-T1` next) | Multi-seed NeuroFuzz vs. AFL++ on `cJSON`, `zlib`, `libpng` completes; DuckDB plots generated |
+| **Phase 5** | Multi-Seed Modal Benchmarking and DuckDB Analytics | **In Progress** (`P5-T1` done, `P5-T2` next) | Multi-seed NeuroFuzz vs. AFL++ on `cJSON`, `zlib`, `libpng` completes; DuckDB plots generated |
 | **Phase 6** | Final Testing, Documentation, and v1.0.0 Release | Locked | All `docs/SPEC.md` Section 5 criteria verified; `v1.0.0` tagged with green CI |
 
 ---
 
 ## 3. Next Immediate Action
-- **Task ID:** `P5-T1`
+- **Task ID:** `P5-T2`
 - **Task File:** `docs/tasks/PHASE-5-TASKS.md`
-- **Goal:** Begin Phase 5 multi-target integration, Modal evaluation benchmarks, and v1.0 release verification.
+- **Goal:** Add `--telemetry-csv` and `--target-name` flags to `neurofuzz fuzz` in `rust_core/src/main.rs` with 5-second flushed 7-column CSV logging and a CSV formatting unit test.
 
 ---
 
@@ -64,3 +64,4 @@
 | 2026-12-30 | `P4-T2` | Added public `NfSaliencyDirective` and safe RAII `OnnxSaliencyHandle` (`load`, `top32_saliency`, `Drop`) in `rust_core/src/ffi.rs`, plus `HavocMutator::mutate_with_saliency` and 3 unit tests in `rust_core/src/mutator.rs`. | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -j 2` (26/26 passed in 0.69s) | 68b0e01 |
 | 2026-12-30 | `P4-T3` | Implemented `Ucb1Bandit` (`Arm::Havoc` vs. `Arm::NeuralSaliency`) optimizing `new_edges` per million `exec_cycles` in `rust_core/src/bandit.rs`, declared `mod bandit;` in `rust_core/src/main.rs`, and added 3 unit tests. | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -j 2` (29/29 passed; stall test shifted >75% pulls to `NeuralSaliency`) | a425bda |
 | 2026-12-30 | `P4-T4` | Implemented `neurofuzz fuzz` CLI subcommand (with `--bench-saliency` and 10k-entry corpus cap) wiring `Ucb1Bandit`, `OnnxSaliencyHandle`, `HavocMutator`, and `CrashTriager`, and passed the Phase 4 Exit Gate on `cJSON`. | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -j 2` (30/30 passed); bench `avg_saliency_ms=3.477 ms` (`p50=3.409 ms`, `p95=4.272 ms`); 10-min `cJSON`: `13,445,089` execs, `90` seeds, Peak RSS `55.9 MB` (`57,220 KB`), `0` sockets, exit `0` | b0b5aed |
+| 2026-12-30 | `P5-T1` | Vendored `zlib v1.4` and `libpng v1.6.59` core C sources, added instrumented harnesses (`targets/zlib/harness.cpp`, `targets/libpng/harness.cpp`) and starter seeds (`seed_01.bin`, `seed_01.png`), and added `NEUROFUZZ_TARGET` (`cjson`|`zlib`|`libpng`) selection to `rust_core/build.rs`. | `cjson`: 30/30 tests (`0.55s`); `zlib` release build + 5s warmup: `92,026 execs/s`, `274` edges, `0` crashes; `libpng` release build + 5s warmup: `110,414 execs/s`, `350` edges, `0` crashes | 3f9984d |
