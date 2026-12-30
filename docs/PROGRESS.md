@@ -5,10 +5,10 @@
 ---
 
 ## 1. Current Status
-- **Active Phase:** Phase 3 — Brain 1 (The Reflex) Training, Evaluation, and ONNX Export
-- **Current Task:** `P3-T4` (Not Started)
-- **Last Completed Task:** `P3-T3` (Combined forward + analytical input-gradient ONNX exporter `py_ml/src/export_onnx.py` and autograd parity unit tests in `py_ml/tests/test_model_export.py`)
-- **CI/CD Status:** Pending PR CI on `feat/p3-t3-onnx-export` -> `main` (`ubuntu-24.04`)
+- **Active Phase:** Phase 4 — Native C++ ONNX Runtime Inference & Rust UCB1 Bandit Scheduler
+- **Current Task:** `P4-T1` (Not Started)
+- **Last Completed Task:** `P3-T4` (Detached Modal T4 GPU pipeline `modal_jobs/train_reflex.py`; Phase 3 Exit Gate passed on `cJSON`: `Macro-F1=0.5531`, `Accuracy=93.42%`, `train=169.67s`, `reflex.onnx=8.23 MB`)
+- **CI/CD Status:** Pending PR CI on `feat/p3-t4-modal-train` -> `main` (`ubuntu-24.04`)
 - **Blockers:** None
 
 ---
@@ -19,17 +19,17 @@
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | Project Setup, Polyglot Build Pipeline, and CI/CD | **Complete** (`P1-T1`–`P1-T4`) | Local `cargo test -j 2` + `pytest` pass; GitHub Actions `ubuntu-24.04` CI green |
 | **Phase 2** | Baseline Polyglot Fuzzing Engine and Warm-Up Pipeline | **Complete** (`P2-T1`–`P2-T4`) | `neurofuzz warmup` runs at >= 2,000 execs/sec on `cJSON` (< 2GB RAM), yields >= 1,000 pairs |
-| **Phase 3** | Brain 1 (The Reflex) Training, Evaluation, and ONNX Export | **In Progress** (`P3-T1`–`P3-T3` complete; `P3-T4` next) | Macro-F1 >= 0.55, Accuracy >= 90%, `reflex.onnx` < 20 MB, numerical grad check passes |
-| **Phase 4** | Native C++ ONNX Saliency and Rust UCB1 Bandit Scheduler | Locked | C++ top-32 saliency < 5ms/batch on CPU; Bandit shifts to neural arm on stall; 10-min `fuzz` clean |
+| **Phase 3** | Brain 1 (The Reflex) Training, Evaluation, and ONNX Export | **Complete** (`P3-T1`–`P3-T4`) | Macro-F1 >= 0.55, Accuracy >= 90%, `reflex.onnx` < 20 MB, numerical grad check passes |
+| **Phase 4** | Native C++ ONNX Saliency and Rust UCB1 Bandit Scheduler | **In Progress** (`P4-T1` next) | C++ top-32 saliency < 5ms/batch on CPU; Bandit shifts to neural arm on stall; 10-min `fuzz` clean |
 | **Phase 5** | Multi-Seed Modal Benchmarking and DuckDB Analytics | Locked | Multi-seed NeuroFuzz vs. AFL++ on `cJSON`, `zlib`, `libpng` completes; DuckDB plots generated |
 | **Phase 6** | Final Testing, Documentation, and v1.0.0 Release | Locked | All `docs/SPEC.md` Section 5 criteria verified; `v1.0.0` tagged with green CI |
 
 ---
 
 ## 3. Next Immediate Action
-- **Task ID:** `P3-T4`
-- **Task File:** `docs/tasks/PHASE-3-TASKS.md`
-- **Goal:** Add detached Modal GPU training job (`modal_jobs/train_reflex.py` + `modal_jobs/requirements.txt`), train Brain 1 on `warmup_data/cjson`, and verify the Phase 3 Exit Gate.
+- **Task ID:** `P4-T1`
+- **Task File:** `docs/tasks/PHASE-4-TASKS.md`
+- **Goal:** Begin Phase 4 native C++ ONNX Runtime integration for Brain 1 (`models/cjson/reflex.onnx`) and Rust UCB1 Bandit scheduling.
 
 ---
 
@@ -59,3 +59,4 @@
 | 2026-12-30 | `P3-T1` | Implemented two-pass streaming warm-up dataset preprocessor (`py_ml/src/preprocess.py`) and unit tests (`py_ml/tests/test_preprocess.py`) outputting `dataset.npz` and `edge_map.json`. | `pytest -v tests/test_preprocess.py` (4/4 passed) and `pytest -v` (7/7 passed) exited `0` | b566e96 |
 | 2026-12-30 | `P3-T2` | Pinned CPU-safe `torch==2.16.0+cpu`, `onnx==1.24.0`, and `onnxruntime==1.32.0`; implemented `ReflexSurrogate` (`py_ml/src/model.py`), class-weighted BCE trainer (`py_ml/src/train.py`), and CPU unit tests (`py_ml/tests/test_model_train.py`). | `pytest -v tests/test_model_train.py` (3/3 passed in 15.07s) and `pytest -v` (10/10 passed in 27.59s) exited `0` | 32c953e |
 | 2026-12-30 | `P3-T3` | Implemented combined forward + analytical `dY/dX` ONNX opset-17 exporter (`py_ml/src/export_onnx.py`) and ONNX Runtime / PyTorch autograd parity tests (`py_ml/tests/test_model_export.py`). | `pytest -v tests/test_model_export.py` (2/2 passed in 7.81s, `atol=1e-4` parity) and `pytest -v` (12/12 passed in 12.63s) exited `0` | 97e6fa8 |
+| 2026-12-30 | `P3-T4` | Added detached Modal T4 GPU training job (`modal_jobs/train_reflex.py`, `modal_jobs/requirements.txt`) with local-SSD staging, upgraded `ReflexSurrogate` to 3-conv + coarse/mean/max pooling with exact analytical ONNX backward pass, and passed Phase 3 Exit Gate on `cJSON`. | `pytest -v` (12/12 passed); Modal T4: `Macro-F1=0.5531`, `Accuracy=93.42%`, `Micro-F1=0.8655`, `train=169.67s`, `reflex.onnx=8.23 MB` (`phase3_gate_passed=true`) | e4e746b |
