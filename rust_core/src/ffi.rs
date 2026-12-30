@@ -57,6 +57,22 @@ pub fn current_bitmap_ptr() -> *const u8 {
     unsafe { nf_engine_get_current_bitmap() }
 }
 
+/// Copies the latest 64KB execution coverage bitmap into a caller-owned buffer.
+/// Isolates all raw-pointer dereferences inside `ffi.rs` so the rest of `rust_core`
+/// stays 100% safe Rust.
+pub fn copy_current_bitmap(out: &mut [u8; BITMAP_SIZE]) {
+    let ptr = current_bitmap_ptr();
+    assert!(
+        !ptr.is_null(),
+        "nf_engine_get_current_bitmap returned a null pointer"
+    );
+    // SAFETY: `ptr` points to the static 65,536-byte `g_current_bitmap` array in C++,
+    // and `out` is a distinct, valid 65,536-byte mutable buffer owned by the caller.
+    unsafe {
+        std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), BITMAP_SIZE);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

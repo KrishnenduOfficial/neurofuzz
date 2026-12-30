@@ -5,10 +5,10 @@
 ---
 
 ## 1. Current Status
-- **Active Phase:** Phase 2 — Baseline Polyglot Fuzzing Engine and Warm-Up Pipeline
-- **Current Task:** `P2-T4` (Not Started)
-- **Last Completed Task:** `P2-T3` (Rust corpus manager `corpus.rs`, deterministic `HavocMutator` `mutator.rs`, and `CrashTriager` `triage.rs` with unit tests)
-- **CI/CD Status:** Green on `ubuntu-24.04` (`rust-native-ci` + `python-ml-ci`); `P2-T3` verified locally
+- **Active Phase:** Phase 3 — Brain 1 (The Reflex) Training, Evaluation, and ONNX Export
+- **Current Task:** `P3-T1` (Not Started)
+- **Last Completed Task:** `P2-T4` (`clap` CLI `warmup`/`triage`/`update`, Phase 2 Exit Gate passed: `>161k execs/sec`, `3.6 MB` peak RSS, `15,000` verified 65,536-byte `cJSON` pairs)
+- **CI/CD Status:** Pending PR CI on `feat/p2-t4-cli-warmup` -> `main` (`ubuntu-24.04`)
 - **Blockers:** None
 
 ---
@@ -18,8 +18,8 @@
 | Phase | Name | Status | Exit Gate |
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | Project Setup, Polyglot Build Pipeline, and CI/CD | **Complete** (`P1-T1`–`P1-T4`) | Local `cargo test -j 2` + `pytest` pass; GitHub Actions `ubuntu-24.04` CI green |
-| **Phase 2** | Baseline Polyglot Fuzzing Engine and Warm-Up Pipeline | **In Progress** (`P2-T1`–`P2-T3` complete; `P2-T4` next) | `neurofuzz warmup` runs at >= 2,000 execs/sec on `cJSON` (< 2GB RAM), yields >= 1,000 pairs |
-| **Phase 3** | Brain 1 (The Reflex) Training, Evaluation, and ONNX Export | Locked | Macro-F1 >= 0.55, Accuracy >= 90%, `reflex.onnx` < 20 MB, numerical grad check passes |
+| **Phase 2** | Baseline Polyglot Fuzzing Engine and Warm-Up Pipeline | **Complete** (`P2-T1`–`P2-T4`) | `neurofuzz warmup` runs at >= 2,000 execs/sec on `cJSON` (< 2GB RAM), yields >= 1,000 pairs |
+| **Phase 3** | Brain 1 (The Reflex) Training, Evaluation, and ONNX Export | **In Progress** (`P3-T1` next) | Macro-F1 >= 0.55, Accuracy >= 90%, `reflex.onnx` < 20 MB, numerical grad check passes |
 | **Phase 4** | Native C++ ONNX Saliency and Rust UCB1 Bandit Scheduler | Locked | C++ top-32 saliency < 5ms/batch on CPU; Bandit shifts to neural arm on stall; 10-min `fuzz` clean |
 | **Phase 5** | Multi-Seed Modal Benchmarking and DuckDB Analytics | Locked | Multi-seed NeuroFuzz vs. AFL++ on `cJSON`, `zlib`, `libpng` completes; DuckDB plots generated |
 | **Phase 6** | Final Testing, Documentation, and v1.0.0 Release | Locked | All `docs/SPEC.md` Section 5 criteria verified; `v1.0.0` tagged with green CI |
@@ -27,9 +27,9 @@
 ---
 
 ## 3. Next Immediate Action
-- **Task ID:** `P2-T4`
-- **Task File:** `docs/tasks/PHASE-2-TASKS.md`
-- **Goal:** Implement `clap` CLI (`warmup`, `triage`, offline `update` stub) and pass the Phase 2 `cJSON` warm-up exit gate.
+- **Task ID:** `P3-T1`
+- **Task File:** `docs/tasks/PHASE-3-TASKS.md`
+- **Goal:** Begin Phase 3 Brain 1 warm-up dataset preprocessing (`py_ml/src/preprocess.py`) using `warmup_data/cjson/`.
 
 ---
 
@@ -55,3 +55,4 @@
 | 2026-12-30 | `P2-T1` | Implemented 65,536-byte AVX2 SIMD bitmap diff kernel (`asm/bitmap_diff_avx2.asm`) and safe `[u8; 65536]` Rust wrapper with 4 unit tests (`rust_core/src/ffi.rs`). | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test -j 2` exited `0` (9/9 tests passed) | fb5ee19 |
 | 2026-12-30 | `P2-T2` | Added SanitizerCoverage 64KB callback (`coverage_callback.cpp`), signal-safe persistent runner (`target_runner.cpp`), vendored `cJSON` `v1.7.19` harness + seed, and updated `build.rs` + FFI coverage tests. | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test -j 2` exited `0` (10/10 tests passed) | 38af1a9 |
 | 2026-12-30 | `P2-T3` | Added pinned crates (`rand 0.10.5`, `serde 1.0.230`, `serde_json 1.0.157`, `sha2 0.11.3`) and implemented `corpus.rs`, `mutator.rs`, and `triage.rs` with unit tests. | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test -j 2` exited `0` (16/16 tests passed) | e9da93b |
+| 2026-12-30 | `P2-T4` | Added `clap` CLI (`warmup`, `triage`, offline-safe `update` stub), `ctrlc` signal handling, and safe `ffi::copy_current_bitmap`; completed Phase 2 Exit Gate on `cJSON` (20-min run). | `cargo fmt/clippy/test` (20/20) + release build passed; `>161k execs/sec`, `max_rss_kb=3656` (~3.6 MB), `15,000` valid 65,536-byte pairs (`998 MB`) | 1cd83d0 |
