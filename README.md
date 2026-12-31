@@ -224,7 +224,7 @@ Continuous integration runs both `rust-native-ci` and `python-ml-ci` on `ubuntu-
 - **Strict Memory & FFI Safety:** All `unsafe` Rust code is confined to [`rust_core/src/ffi.rs`](rust_core/src/ffi.rs); C++ ONNX exceptions are trapped before crossing `extern "C"`; inputs are clamped at `65,536` bytes with `setitimer`/`SIGALRM` timeouts and a `64 MiB` corpus RAM cap.
 - **Authorized Defensive QA Only:** NeuroFuzz is intended solely for defensive fuzzing and reliability testing of authorized software targets.
 
-Full verification evidence is documented in [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md).
+Full verification evidence is documented in [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md), and vulnerability disclosure guidelines are in [`SECURITY.md`](SECURITY.md).
 
 ---
 
