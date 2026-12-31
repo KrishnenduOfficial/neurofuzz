@@ -25,7 +25,7 @@ jobs:
 
       - name: Cache ONNX Runtime C++ (Linux x64 v1.32.0)
         id: cache-ort
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.local/opt/onnxruntime-linux-x64-1.32.0
           key: ort-linux-x64-1.32.0
