@@ -9,7 +9,7 @@ extern "C" {
 typedef struct {
     uint8_t  new_edge_found;   // 1 if AVX2 diff found an unseen edge, else 0
     uint8_t  crashed;          // 1 if target raised SIGSEGV/SIGABRT/ASan error
-    uint16_t reserved;
+    uint16_t crash_signal;     // POSIX signal number (e.g., 11 for SIGSEGV; 0 if no crash)
     uint32_t new_edge_count;   // Number of newly discovered edges in this run
     uint64_t exec_cycles;      // RDTSCP cycle delta
     uint64_t crash_hash;       // 64-bit stack hash (0 if no crash)

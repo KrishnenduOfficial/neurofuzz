@@ -358,7 +358,12 @@ fn run_warmup(
         total_edges += u64::from(res.new_edge_count);
 
         if res.crashed != 0 {
-            let _ = triager.record_crash(crashes_dir, res.crash_hash, initial_input)?;
+            let _ = triager.record_crash_with_signal(
+                crashes_dir,
+                res.crash_hash,
+                i32::from(res.crash_signal),
+                initial_input,
+            )?;
         }
 
         if res.new_edge_found != 0 && saved_pairs < max_pairs {
@@ -390,7 +395,12 @@ fn run_warmup(
         total_execs += 1;
 
         if res.crashed != 0 {
-            let _ = triager.record_crash(crashes_dir, res.crash_hash, &candidate)?;
+            let _ = triager.record_crash_with_signal(
+                crashes_dir,
+                res.crash_hash,
+                i32::from(res.crash_signal),
+                &candidate,
+            )?;
         }
 
         if res.new_edge_found != 0 {
@@ -551,7 +561,12 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         total_execs += 1;
         total_edges += u64::from(res.new_edge_count);
         if res.crashed != 0 {
-            let _ = triager.record_crash(&cfg.crashes_dir, res.crash_hash, initial_input)?;
+            let _ = triager.record_crash_with_signal(
+                &cfg.crashes_dir,
+                res.crash_hash,
+                i32::from(res.crash_signal),
+                initial_input,
+            )?;
         }
     }
 
@@ -583,8 +598,12 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
                     batch_cycles = batch_cycles.saturating_add(res.exec_cycles);
 
                     if res.crashed != 0 {
-                        let _ =
-                            triager.record_crash(&cfg.crashes_dir, res.crash_hash, &candidate)?;
+                        let _ = triager.record_crash_with_signal(
+                            &cfg.crashes_dir,
+                            res.crash_hash,
+                            i32::from(res.crash_signal),
+                            &candidate,
+                        )?;
                     }
                     if res.new_edge_found != 0 {
                         batch_new_edges = batch_new_edges.saturating_add(res.new_edge_count);
@@ -614,8 +633,12 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
                     batch_cycles = batch_cycles.saturating_add(res.exec_cycles);
 
                     if res.crashed != 0 {
-                        let _ =
-                            triager.record_crash(&cfg.crashes_dir, res.crash_hash, &candidate)?;
+                        let _ = triager.record_crash_with_signal(
+                            &cfg.crashes_dir,
+                            res.crash_hash,
+                            i32::from(res.crash_signal),
+                            &candidate,
+                        )?;
                     }
                     if res.new_edge_found != 0 {
                         batch_new_edges = batch_new_edges.saturating_add(res.new_edge_count);

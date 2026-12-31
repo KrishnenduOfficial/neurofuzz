@@ -37,7 +37,7 @@ deactivate
 ## Adding a New Vendored QA Target
 
 1. Vendor the upstream C/C++ library and its license under `targets/<name>/vendor/`.
-2. Add a persistent-mode harness in `targets/<name>/harness.cpp` implementing `nf_target_run(const uint8_t* data, size_t len)` with static/bounded buffers.
+2. Add a persistent-mode harness in `targets/<name>/harness.cpp` implementing `nf_target_fuzz_one(const uint8_t* data, size_t len)` with static/bounded buffers.
 3. Add minimal valid starter seeds under `targets/<name>/seeds/`.
 4. Register `<name>` in `rust_core/build.rs` under `NEUROFUZZ_TARGET`.
 5. Verify with `NEUROFUZZ_TARGET=<name> cargo test -j 2`.

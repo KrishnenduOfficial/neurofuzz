@@ -136,6 +136,7 @@ NfExecResult nf_engine_run_one(const uint8_t* data, size_t len) {
             const int sig = static_cast<int>(g_last_signal);
             if (sig != SIGALRM) {
                 res.crashed = 1;
+                res.crash_signal = (sig > 0) ? static_cast<uint16_t>(sig) : 0;
                 res.crash_hash = compute_crash_hash(
                     sig,
                     static_cast<uintptr_t>(g_crash_ip),

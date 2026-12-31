@@ -11,7 +11,7 @@ pub const TOP_K_SALIENCY: usize = 32;
 pub struct NfExecResult {
     pub new_edge_found: u8,
     pub crashed: u8,
-    pub reserved: u16,
+    pub crash_signal: u16,
     pub new_edge_count: u32,
     pub exec_cycles: u64,
     pub crash_hash: u64,
