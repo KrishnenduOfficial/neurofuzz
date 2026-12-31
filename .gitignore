@@ -28,3 +28,7 @@ Thumbs.db
 
 # Downloaded Brain 1 ONNX models and checkpoints
 models/
+
+# Local benchmark Parquet downloads and generated reports
+benchmarks_out/
+benchmarks_report/

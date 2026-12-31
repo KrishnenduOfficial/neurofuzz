@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a reproducible bug in NeuroFuzz (engine, CLI, ML pipeline, or analytics)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "For security vulnerabilities, use Private Security Advisories instead of a public issue."
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - rust_core (CLI / Corpus / Mutator / Bandit)
+        - cpp_engine (Target Runner / ONNX Saliency)
+        - asm (x86_64 NASM AVX2 / RDTSCP)
+        - py_ml (Preprocess / Brain 1 Train / ONNX Export)
+        - modal_jobs (Modal Training / Benchmark / DuckDB Analytics)
+        - Documentation / CI
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      placeholder: Describe what happened vs. what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: Exact CLI command, flags, NEUROFUZZ_TARGET, and seed.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "OS/WSL2 version, Rust version, Clang version, ONNX Runtime version, Python version"
+    validations:
+      required: true

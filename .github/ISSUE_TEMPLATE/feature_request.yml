@@ -1,0 +1,25 @@
+name: Feature Request
+description: Propose a new capability, QA target, or improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      placeholder: What limitation or use case does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      placeholder: Describe the desired behavior, CLI flags, or architecture.
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Compatibility Check
+      options:
+        - label: Preserves offline-by-default execution (zero network syscalls in the fuzzer binary)
+        - label: Fits within the 8 GB RAM local WSL2 development budget
