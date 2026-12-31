@@ -1,5 +1,20 @@
 # NeuroFuzz
 
+[![NeuroFuzz CI](https://github.com/KrishnenduOfficial/neurofuzz/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/KrishnenduOfficial/neurofuzz/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/KrishnenduOfficial/neurofuzz?label=release&color=blue)](https://github.com/KrishnenduOfficial/neurofuzz/releases/tag/v1.0.0)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Offline-First](https://img.shields.io/badge/Network-0_Syscalls_(Offline)-2ea44f)](docs/SECURITY_AUDIT.md)
+[![Platform](https://img.shields.io/badge/Platform-Linux_x86__64_%7C_WSL2-informational)](#prerequisites--wsl2-ubuntu-setup)
+
+![Rust](https://img.shields.io/badge/Rust-1.101.0-000000?logo=rust&logoColor=white)
+![C++20](https://img.shields.io/badge/C%2B%2B-20_(Clang)-00599C?logo=cplusplus&logoColor=white)
+![NASM](https://img.shields.io/badge/x86__64_NASM-AVX2_%7C_RDTSCP-4B5563)
+![ONNX Runtime](https://img.shields.io/badge/ONNX_Runtime-1.32.0-005CED?logo=onnx&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-2.16-EE4C2C?logo=pytorch&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![DuckDB](https://img.shields.io/badge/DuckDB-Analytics-FFF000?logo=duckdb&logoColor=black)
+![Modal](https://img.shields.io/badge/Modal-T4_GPU_%26_Benchmarks-10B981)
+
 Offline-first, polyglot, neural-guided coverage fuzzer for defensive QA on open-source C/C++ libraries.
 
 NeuroFuzz combines a native **x86_64 NASM + C++20 + Rust** persistent-mode fuzzing engine with **Brain 1 (The Reflex)**—a lightweight PyTorch surrogate neural network exported to ONNX Runtime for sub-5 ms CPU gradient-guided byte saliency—scheduled dynamically alongside classic Havoc mutations by a **UCB1 Multi-Armed Bandit**.
