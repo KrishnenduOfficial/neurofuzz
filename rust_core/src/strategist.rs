@@ -5,7 +5,14 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static NEXT_WORK_DIR_ID: AtomicU64 = AtomicU64::new(1);
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,12 +42,45 @@ pub struct StrategistIngestStats {
     pub tokens_added: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct AsyncIngestReport {
+    pub trigger_id: u64,
+    pub elapsed: Duration,
+    pub stats: StrategistIngestStats,
+}
+
+#[derive(Debug)]
+struct AsyncJobOutcome {
+    elapsed: Duration,
+    payload_raw: io::Result<Option<String>>,
+}
+
+#[derive(Debug)]
+struct InFlightJob {
+    trigger_id: u64,
+    rx: Receiver<AsyncJobOutcome>,
+    cancel: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
 #[derive(Debug)]
 pub struct StrategistBridge {
     watch_dir: Option<PathBuf>,
     cmd: Option<String>,
     seen_files: HashSet<PathBuf>,
     trigger_count: u64,
+    in_flight: Option<InFlightJob>,
+}
+
+impl Drop for StrategistBridge {
+    fn drop(&mut self) {
+        if let Some(mut job) = self.in_flight.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            if let Some(handle) = job.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 impl StrategistBridge {
@@ -50,6 +90,7 @@ impl StrategistBridge {
             cmd,
             seen_files: HashSet::new(),
             trigger_count: 0,
+            in_flight: None,
         }
     }
 
@@ -57,12 +98,151 @@ impl StrategistBridge {
         self.watch_dir.is_some() || self.cmd.is_some()
     }
 
+    pub fn has_cmd(&self) -> bool {
+        self.cmd.is_some()
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
     pub fn trigger_count(&self) -> u64 {
         self.trigger_count
     }
 
-    /// Invokes the offline Strategist command (if configured) and ingests any new seeds/tokens
-    /// from both the command output and `watch_dir`.
+    /// Dispatches the offline Strategist command onto a background worker thread without
+    /// blocking the fuzzing hot loop. Returns `Ok(false)` if no command is configured or
+    /// a worker is already in flight.
+    pub fn trigger_async(
+        &mut self,
+        target: &str,
+        total_execs: u64,
+        total_edges: u64,
+        corpus: &Corpus,
+    ) -> io::Result<bool> {
+        if self.in_flight.is_some() {
+            return Ok(false);
+        }
+        let Some(cmd_str) = self.cmd.clone() else {
+            return Ok(false);
+        };
+
+        self.trigger_count += 1;
+        let trigger_id = self.trigger_count;
+        let work_id = NEXT_WORK_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let work_dir = std::env::temp_dir().join(format!(
+            "neurofuzz_strategist_{}_{}",
+            std::process::id(),
+            work_id
+        ));
+        fs::create_dir_all(&work_dir)?;
+        let ctx_path = work_dir.join("stall_context.json");
+        let out_path = work_dir.join("strategist_out.json");
+
+        let sample_seeds_hex: Vec<String> = corpus
+            .seeds()
+            .iter()
+            .rev()
+            .take(4)
+            .map(|s| bytes_to_hex(&s[..s.len().min(128)]))
+            .collect();
+
+        let ctx = StallContext {
+            target,
+            total_execs,
+            total_edges,
+            corpus_size: corpus.len(),
+            sample_seeds_hex,
+        };
+        let ctx_json = serde_json::to_string_pretty(&ctx)
+            .map_err(|err| io::Error::other(format!("serialize stall context: {err}")))?;
+        fs::write(&ctx_path, ctx_json)?;
+
+        let expanded = cmd_str
+            .replace("{context}", &ctx_path.to_string_lossy())
+            .replace("{out}", &out_path.to_string_lossy());
+
+        let (tx, rx) = mpsc::channel::<AsyncJobOutcome>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+
+        let handle = thread::Builder::new()
+            .name(format!("nf-strategist-{trigger_id}"))
+            .spawn(move || {
+                let started = Instant::now();
+                let payload_raw = run_strategist_worker(&expanded, &out_path, &cancel_worker);
+                let _ = fs::remove_dir_all(&work_dir);
+                let _ = tx.send(AsyncJobOutcome {
+                    elapsed: started.elapsed(),
+                    payload_raw,
+                });
+            })?;
+
+        self.in_flight = Some(InFlightJob {
+            trigger_id,
+            rx,
+            cancel,
+            handle: Some(handle),
+        });
+        Ok(true)
+    }
+
+    /// Non-blocking check for a finished background Strategist job. Ingests any returned
+    /// tokens/seeds into `corpus` and `dict` immediately when ready.
+    pub fn poll_completed(
+        &mut self,
+        corpus: &mut Corpus,
+        dict: &mut TokenDictionary,
+        max_corpus: usize,
+    ) -> io::Result<Option<AsyncIngestReport>> {
+        let Some(job) = self.in_flight.as_ref() else {
+            return Ok(None);
+        };
+
+        match job.rx.try_recv() {
+            Ok(outcome) => {
+                let mut finished = self.in_flight.take().expect("in_flight checked above");
+                if let Some(handle) = finished.handle.take() {
+                    let _ = handle.join();
+                }
+                let stats = match outcome.payload_raw? {
+                    Some(raw) => ingest_json_payload(&raw, corpus, dict, max_corpus)?,
+                    None => StrategistIngestStats::default(),
+                };
+                Ok(Some(AsyncIngestReport {
+                    trigger_id: finished.trigger_id,
+                    elapsed: outcome.elapsed,
+                    stats,
+                }))
+            }
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                let mut finished = self.in_flight.take().expect("in_flight checked above");
+                if let Some(handle) = finished.handle.take() {
+                    let _ = handle.join();
+                }
+                Err(io::Error::other("async strategist worker disconnected"))
+            }
+        }
+    }
+
+    /// Polls `watch_dir` (if configured) for newly dropped `.json`, `.dict`, or raw seed files.
+    pub fn poll_watch_dir(
+        &mut self,
+        corpus: &mut Corpus,
+        dict: &mut TokenDictionary,
+        max_corpus: usize,
+    ) -> io::Result<StrategistIngestStats> {
+        let Some(dir) = self.watch_dir.clone() else {
+            return Ok(StrategistIngestStats::default());
+        };
+        if !dir.is_dir() {
+            return Ok(StrategistIngestStats::default());
+        }
+        self.ingest_watch_dir(&dir, corpus, dict, max_corpus)
+    }
+
+    /// Synchronous stall hook kept for compatibility and deterministic tests.
     pub fn on_stall(
         &mut self,
         target: &str,
@@ -76,10 +256,11 @@ impl StrategistBridge {
         self.trigger_count += 1;
 
         if let Some(cmd_str) = self.cmd.clone() {
+            let work_id = NEXT_WORK_DIR_ID.fetch_add(1, Ordering::Relaxed);
             let work_dir = std::env::temp_dir().join(format!(
                 "neurofuzz_strategist_{}_{}",
                 std::process::id(),
-                self.trigger_count
+                work_id
             ));
             fs::create_dir_all(&work_dir)?;
             let ctx_path = work_dir.join("stall_context.json");
@@ -118,13 +299,9 @@ impl StrategistBridge {
             let _ = fs::remove_dir_all(&work_dir);
         }
 
-        if let Some(dir) = self.watch_dir.clone() {
-            if dir.is_dir() {
-                let added = self.ingest_watch_dir(&dir, corpus, dict, max_corpus)?;
-                stats.seeds_added += added.seeds_added;
-                stats.tokens_added += added.tokens_added;
-            }
-        }
+        let dir_added = self.poll_watch_dir(corpus, dict, max_corpus)?;
+        stats.seeds_added += dir_added.seeds_added;
+        stats.tokens_added += dir_added.tokens_added;
 
         Ok(stats)
     }
@@ -190,6 +367,42 @@ impl StrategistBridge {
         }
 
         Ok(stats)
+    }
+}
+
+fn run_strategist_worker(
+    expanded_cmd: &str,
+    out_path: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<Option<String>> {
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(expanded_cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        match child.try_wait()? {
+            Some(status) => {
+                if !status.success() {
+                    return Err(io::Error::other(format!(
+                        "strategist command exited with status {status}"
+                    )));
+                }
+                if out_path.is_file() {
+                    return Ok(Some(fs::read_to_string(out_path)?));
+                }
+                return Ok(None);
+            }
+            None => thread::sleep(Duration::from_millis(50)),
+        }
     }
 }
 
@@ -269,5 +482,56 @@ mod tests {
         assert_eq!(stats.seeds_added, 1);
         assert_eq!(corpus.get(0), Some(br#"{"a":1}"#.as_slice()));
         assert_eq!(dict.len(), 2);
+    }
+
+    #[test]
+    fn test_async_strategist_is_non_blocking_and_ingests_on_poll() {
+        let mut corpus = Corpus::with_max_ram_bytes(DEFAULT_MAX_RAM_BYTES);
+        corpus.add_seed(b"{}".to_vec());
+        let mut dict = TokenDictionary::new();
+
+        let cmd =
+            r#"sleep 0.2 && printf '{"tokens":["NaN","1e309"],"seeds_hex":["5b5d"]}' > "{out}""#;
+        let mut bridge = StrategistBridge::new(None, Some(cmd.to_string()));
+
+        let t0 = Instant::now();
+        let dispatched = bridge.trigger_async("cjson", 1000, 42, &corpus).unwrap();
+        assert!(dispatched);
+        assert!(t0.elapsed() < Duration::from_millis(120));
+        assert!(bridge.is_in_flight());
+
+        // Overlapping trigger while in-flight must be ignored cleanly
+        let second = bridge.trigger_async("cjson", 2000, 42, &corpus).unwrap();
+        assert!(!second);
+        assert_eq!(bridge.trigger_count(), 1);
+
+        // Wait until background worker completes and poll ingests result
+        let mut report = None;
+        for _ in 0..40 {
+            if let Some(r) = bridge.poll_completed(&mut corpus, &mut dict, 100).unwrap() {
+                report = Some(r);
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let report = report.expect("async strategist worker should complete");
+        assert!(!bridge.is_in_flight());
+        assert_eq!(report.trigger_id, 1);
+        assert_eq!(report.stats.tokens_added, 2);
+        assert_eq!(report.stats.seeds_added, 1);
+        assert_eq!(dict.len(), 2);
+        assert_eq!(corpus.len(), 2);
+    }
+
+    #[test]
+    fn test_async_strategist_drop_cancels_slow_worker_quickly() {
+        let mut corpus = Corpus::with_max_ram_bytes(DEFAULT_MAX_RAM_BYTES);
+        corpus.add_seed(b"{}".to_vec());
+        let mut bridge = StrategistBridge::new(None, Some("exec sleep 30".to_string()));
+
+        assert!(bridge.trigger_async("cjson", 100, 10, &corpus).unwrap());
+        let t0 = Instant::now();
+        drop(bridge);
+        assert!(t0.elapsed() < Duration::from_secs(2));
     }
 }

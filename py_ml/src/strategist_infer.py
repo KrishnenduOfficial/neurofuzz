@@ -52,21 +52,24 @@ STRATEGIST_JSON_SCHEMA = json.dumps(
 )
 
 
-def _detect_cpu_threads(cap: int = 8) -> int:
-    """Respects Linux cgroup v2 CPU quotas so llama-cli avoids CFS throttling."""
+def _detect_cpu_threads(cap: int = 7, reserve_cpus: int = 1) -> int:
+    """Respects Linux cgroup v2 CPU quotas and reserves core(s) for the fuzzing loop."""
+    detected = None
     cgroup_max = Path("/sys/fs/cgroup/cpu.max")
     if cgroup_max.is_file():
         try:
             quota, period = cgroup_max.read_text(encoding="utf-8").strip().split()[:2]
             if quota != "max" and int(period) > 0:
-                cpus = max(1, int(quota) // int(period))
-                return min(cpus, cap)
+                detected = max(1, int(quota) // int(period))
         except Exception:
             pass
-    try:
-        return max(1, min(len(os.sched_getaffinity(0)), cap))
-    except AttributeError:
-        return max(1, min(os.cpu_count() or 4, cap))
+    if detected is None:
+        try:
+            detected = len(os.sched_getaffinity(0))
+        except AttributeError:
+            detected = os.cpu_count() or 4
+    usable = max(1, detected - reserve_cpus) if detected > 1 else 1
+    return min(usable, cap)
 
 
 def heuristic_stall_break(context: dict[str, Any]) -> dict[str, Any]:
@@ -197,13 +200,13 @@ def run_local_gguf_with_meta(
     context: dict[str, Any],
     *,
     timeout: int = 90,
-    max_tokens: int = 140,
+    max_tokens: int = 256,
     strict_gguf: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     user_payload = _normalize_user_payload(context)
     user_prompt = json.dumps(user_payload, sort_keys=True)
     help_text = _get_llama_help(llama_cli)
-    threads = _detect_cpu_threads(cap=8)
+    threads = _detect_cpu_threads(cap=7, reserve_cpus=1)
 
     cmd = [
         llama_cli,
@@ -287,7 +290,7 @@ def main() -> None:
     parser.add_argument("--gguf", type=Path, default=None, help="Optional local Q4_K_M GGUF model")
     parser.add_argument("--llama-cli", default="llama-cli", help="Path to local llama.cpp CLI binary")
     parser.add_argument("--timeout", type=int, default=90, help="GGUF subprocess timeout in seconds")
-    parser.add_argument("--max-tokens", type=int, default=140, help="Max tokens for GGUF generation")
+    parser.add_argument("--max-tokens", type=int, default=256, help="Max tokens for GGUF generation")
     parser.add_argument("--strict-gguf", action="store_true", help="Fail instead of falling back to heuristic")
     parser.add_argument("--meta-jsonl", type=Path, default=None, help="Optional JSONL telemetry log")
     args = parser.parse_args()

@@ -875,21 +875,36 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         }
 
         bandit.update(arm, batch_new_edges, batch_cycles);
+        if strategist.is_in_flight() {
+            match strategist.poll_completed(&mut corpus, &mut dict, cfg.max_corpus) {
+                Ok(Some(report)) => {
+                    if report.stats.seeds_added > 0 || report.stats.tokens_added > 0 {
+                        println!(
+                            "strategist async #{} completed in {:.1}s: injected seeds={} tokens={} (corpus={} dict={})",
+                            report.trigger_id,
+                            report.elapsed.as_secs_f64(),
+                            report.stats.seeds_added,
+                            report.stats.tokens_added,
+                            corpus.len(),
+                            dict.len()
+                        );
+                    }
+                    last_edge_time = Instant::now();
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("warning: async strategist worker failed: {err}");
+                    last_edge_time = Instant::now();
+                }
+            }
+        }
         if batch_new_edges > 0 {
             last_edge_time = Instant::now();
         } else if strategist.is_enabled() && last_edge_time.elapsed() >= stall_threshold {
-            match strategist.on_stall(
-                &cfg.target_name,
-                total_execs,
-                total_edges,
-                &mut corpus,
-                &mut dict,
-                cfg.max_corpus,
-            ) {
+            match strategist.poll_watch_dir(&mut corpus, &mut dict, cfg.max_corpus) {
                 Ok(st) if st.seeds_added > 0 || st.tokens_added > 0 => {
                     println!(
-                        "strategist trigger #{}: injected seeds={} tokens={} (corpus={} dict={})",
-                        strategist.trigger_count(),
+                        "strategist watch_dir: injected seeds={} tokens={} (corpus={} dict={})",
                         st.seeds_added,
                         st.tokens_added,
                         corpus.len(),
@@ -897,7 +912,22 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
                     );
                 }
                 Ok(_) => {}
-                Err(err) => eprintln!("warning: strategist stall hook failed: {err}"),
+                Err(err) => eprintln!("warning: strategist watch_dir poll failed: {err}"),
+            }
+            if strategist.has_cmd() && !strategist.is_in_flight() {
+                match strategist.trigger_async(&cfg.target_name, total_execs, total_edges, &corpus)
+                {
+                    Ok(true) => {
+                        println!(
+                            "strategist trigger #{}: dispatched async worker (corpus={} edges={})",
+                            strategist.trigger_count(),
+                            corpus.len(),
+                            total_edges
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => eprintln!("warning: strategist async dispatch failed: {err}"),
+                }
             }
             last_edge_time = Instant::now();
         }

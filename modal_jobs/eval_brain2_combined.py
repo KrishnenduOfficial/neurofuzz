@@ -286,7 +286,7 @@ def _standalone_brain2_check(repo_dir: Path, gguf_path: Path, llama_cli: Path) -
     }
     for mode, extra_args in (
         ("heuristic", []),
-        ("trained_qlora_gguf", ["--llama-cli", str(llama_cli), "--gguf", str(gguf_path), "--timeout", "90"]),
+        ("trained_qlora_gguf", ["--llama-cli", str(llama_cli), "--gguf", str(gguf_path), "--timeout", "120"]),
     ):
         valid_json = 0
         gguf_direct = 0
@@ -426,7 +426,7 @@ def _run_four_arms_suite(
                         str(stall_sec),
                         "--strategist-cmd",
                         f"python3 {repo_dir}/py_ml/src/strategist_infer.py --context {{context}} --out {{out}} "
-                        f"--llama-cli {llama_cli} --gguf {gguf_path} --timeout 90 --meta-jsonl {meta_jsonl}",
+                        f"--llama-cli {llama_cli} --gguf {gguf_path} --timeout 120 --meta-jsonl {meta_jsonl}",
                     ]
                 )
 
