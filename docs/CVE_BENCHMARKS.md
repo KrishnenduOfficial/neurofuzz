@@ -30,3 +30,10 @@ This report separates **verified live measurements** from **pending 40-CVE campa
 ![40-CVE Suite Composition](assets/cve_suite_buckets.png)
 
 - **Status:** 40 entries scaffolded across 4 buckets (`parsers`: 12, `compression_images`: 10, `regex_crypto_query`: 10, `systems_media`: 8). Full multi-CVE trigger rates, ASan/UBSan `.log` traces, and minimized PoC SHA-256 digests will be appended once the remaining pinned harnesses complete their Modal/local runs.
+
+## 5. Verified Brain 2 (`cjson`) Strategist Bundle (`v2.0.0`)
+
+- **Base model:** `Qwen/Qwen2.5-Coder-1.5B-Instruct`
+- **Artifacts verified (`neurofuzz update --verify-manifest`):** 6 files (`adapter_model.safetensors` 36 MB, `adapter_config.json`, `tokenizer.json` 11 MB, `tokenizer_config.json`, `chat_template.jinja`, `README.md`; total `47 MB`).
+- **Offline schema & novelty check (`strategist_infer.py`):** `Schema valid: True`, `tokens=7`, `novel_vs_dict=2` relative to the 20 tokens in `targets/cjson/cjson.dict`.
+- **Release hygiene:** Model weights remain outside Git and are distributed as a checksummed release tarball (`neurofuzz-strategist-cjson-v2.0.0.tar.gz` + `.sha256`).
