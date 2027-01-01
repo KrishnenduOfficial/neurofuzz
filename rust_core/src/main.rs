@@ -34,6 +34,8 @@ use crate::triage::{CrashRecord, CrashTriager};
 
 /// Default per-execution timeout guard in milliseconds (`P2-T4` spec).
 const DEFAULT_TIMEOUT_MS: u32 = 100;
+/// Default timeout for single-input replay & minimization (allows cold sanitizer symbolization).
+const DEFAULT_REPRO_TIMEOUT_MS: u32 = 1_000;
 /// Default upper bound on saved warm-up pairs to keep local disk usage bounded on 8GB laptops.
 const DEFAULT_MAX_WARMUP_PAIRS: usize = 15_000;
 /// Default cap on in-memory corpus entries during long `neurofuzz fuzz` runs (`P4-T4` spec).
@@ -195,7 +197,7 @@ enum Commands {
         input: PathBuf,
 
         /// Per-input execution timeout guard in milliseconds.
-        #[arg(long, default_value_t = DEFAULT_TIMEOUT_MS)]
+        #[arg(long, default_value_t = DEFAULT_REPRO_TIMEOUT_MS)]
         timeout_ms: u32,
 
         /// Execution isolation mode (`auto` picks `forkserver` for ASan/UBSan builds).
@@ -218,7 +220,7 @@ enum Commands {
         out: PathBuf,
 
         /// Per-input execution timeout guard in milliseconds.
-        #[arg(long, default_value_t = DEFAULT_TIMEOUT_MS)]
+        #[arg(long, default_value_t = DEFAULT_REPRO_TIMEOUT_MS)]
         timeout_ms: u32,
 
         /// Execution isolation mode (`auto` picks `forkserver` for ASan/UBSan builds).

@@ -45,6 +45,7 @@ namespace {
 constexpr size_t kBitmapSize = 65536;
 constexpr size_t kMaxInputBytes = 65536;
 constexpr size_t kMaxCrashLogBytes = 8192;
+constexpr uint32_t kSanitizerGraceMs = 2500;
 constexpr uint32_t kMaxPersistentExecs = 10000;
 constexpr uint32_t kWorkerQuitSentinel = 0xFFFFFFFFu;
 constexpr uint32_t kErrDrainStride = 128;
@@ -228,11 +229,11 @@ void drain_fd_discard(int fd) noexcept {
     }
 }
 
-size_t drain_fd_to_buf(int fd, char* out, size_t max_len) noexcept {
+size_t append_fd_to_buf(int fd, char* out, size_t existing_len, size_t max_len) noexcept {
     if (fd < 0 || out == nullptr || max_len == 0) {
-        return 0;
+        return existing_len;
     }
-    size_t total = 0;
+    size_t total = std::min(existing_len, max_len - 1);
     while (total + 1 < max_len) {
         const ssize_t n = ::read(fd, out + total, max_len - 1 - total);
         if (n > 0) {
@@ -244,9 +245,21 @@ size_t drain_fd_to_buf(int fd, char* out, size_t max_len) noexcept {
         }
     }
     out[total] = '\0';
-    // Discard any excess beyond kMaxCrashLogBytes so the pipe is fully empty.
-    drain_fd_discard(fd);
+    if (total + 1 >= max_len) {
+        drain_fd_discard(fd);
+    }
     return total;
+}
+
+bool looks_like_sanitizer_output(const char* log) noexcept {
+    if (log == nullptr || log[0] == '\0') {
+        return false;
+    }
+    return std::strstr(log, "AddressSanitizer") != nullptr ||
+           std::strstr(log, "UndefinedBehaviorSanitizer") != nullptr ||
+           std::strstr(log, "ERROR:") != nullptr ||
+           std::strstr(log, "runtime error:") != nullptr ||
+           std::strstr(log, "SUMMARY:") != nullptr;
 }
 
 uint64_t fnv1a_byte(uint64_t h, uint8_t b) noexcept {
@@ -506,7 +519,13 @@ int32_t reap_worker(pid_t& worker_pid, bool force_kill) noexcept {
     ::_exit(0);
 }
 
-bool request_worker_transition(uint8_t cmd, int32_t& out_wstatus, char* captured_log, size_t log_cap) noexcept {
+bool request_worker_transition(
+    uint8_t cmd,
+    int32_t& out_wstatus,
+    char* captured_log,
+    size_t log_cap,
+    size_t existing_log_len = 0
+) noexcept {
     // Close write command & response pipes first so a live worker exits cleanly if needed.
     close_fd(g_fs.work_cmd_wr);
     close_fd(g_fs.work_rsp_rd);
@@ -526,7 +545,7 @@ bool request_worker_transition(uint8_t cmd, int32_t& out_wstatus, char* captured
 
     // Worker has been reaped by Zygote, so all ASan/UBSan stderr writes are now flushed in old_err_rd.
     if (captured_log != nullptr && log_cap > 0) {
-        (void)drain_fd_to_buf(old_err_rd, captured_log, log_cap);
+        (void)append_fd_to_buf(old_err_rd, captured_log, existing_log_len, log_cap);
     }
     close_fd(old_err_rd);
 
@@ -659,7 +678,38 @@ NfExecResult nf_forkserver_run_one(const uint8_t* data, size_t len) {
         if (wrote) {
             const int prc = poll_readable(g_fs.work_rsp_rd, g_fs.timeout_ms);
             if (prc == 0) {
-                // Execution timed out: kill and respawn worker, do NOT log as a crash.
+                // Check whether the worker already emitted ASan/UBSan output and is just symbolizing.
+                const size_t pre_len = append_fd_to_buf(
+                    g_fs.work_err_rd, g_last_crash_log, 0, sizeof(g_last_crash_log));
+                if (pre_len > 0 && looks_like_sanitizer_output(g_last_crash_log)) {
+                    const int grace = poll_readable(g_fs.work_rsp_rd, kSanitizerGraceMs);
+                    int32_t wstatus = 0;
+                    const uint8_t zcmd = (grace > 0) ? kZygCmdReapSpawn : kZygCmdKillSpawn;
+                    if (!request_worker_transition(
+                            zcmd, wstatus, g_last_crash_log, sizeof(g_last_crash_log), pre_len)) {
+                        return res;
+                    }
+                    int sig = SIGABRT;
+                    if (WIFSIGNALED(wstatus)) {
+                        sig = WTERMSIG(wstatus);
+                    }
+                    const size_t log_len = std::strlen(g_last_crash_log);
+                    res.crashed = 1;
+                    res.crash_signal =
+                        (sig > 0) ? static_cast<uint16_t>(sig) : static_cast<uint16_t>(SIGABRT);
+                    res.crash_hash = compute_forkserver_crash_hash(
+                        sig, g_last_crash_log, log_len, g_fs.shm->current_bitmap);
+
+                    nf_classify_bitmap(g_fs.shm->current_bitmap);
+                    const uint32_t new_edges =
+                        nf_bitmap_diff_avx2(g_global_bitmap, g_fs.shm->current_bitmap);
+                    res.new_edge_count = new_edges;
+                    res.new_edge_found = (new_edges > 0) ? 1 : 0;
+                    return res;
+                }
+
+                // Genuine timeout: kill and respawn worker, do NOT log as a crash.
+                g_last_crash_log[0] = '\0';
                 int32_t ignored_wstatus = 0;
                 (void)request_worker_transition(kZygCmdKillSpawn, ignored_wstatus, nullptr, 0);
                 return res;
