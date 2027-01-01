@@ -9,6 +9,7 @@ mod dict;
 mod ffi;
 mod minimize;
 mod mutator;
+mod strategist;
 mod triage;
 mod update;
 
@@ -30,6 +31,7 @@ use crate::corpus::Corpus;
 use crate::dict::TokenDictionary;
 use crate::ffi::{EngineMode, EngineSession, OnnxSaliencyHandle, BITMAP_SIZE};
 use crate::mutator::HavocMutator;
+use crate::strategist::StrategistBridge;
 use crate::triage::{CrashRecord, CrashTriager};
 
 /// Default per-execution timeout guard in milliseconds (`P2-T4` spec).
@@ -178,6 +180,18 @@ enum Commands {
         /// Optional AFL/libFuzzer-format token dictionary file for structured mutations.
         #[arg(long)]
         dict: Option<PathBuf>,
+
+        /// Optional directory polled on coverage stalls for Brain 2 Strategist seeds/tokens.
+        #[arg(long)]
+        strategist_dir: Option<PathBuf>,
+
+        /// Optional offline local Brain 2 Strategist command (`{context}` and `{out}` placeholders).
+        #[arg(long)]
+        strategist_cmd: Option<String>,
+
+        /// Seconds without new coverage before triggering Brain 2 Strategist.
+        #[arg(long, default_value_t = 60)]
+        stall_sec: u64,
     },
 
     /// Read deduplicated `*.json` crash metadata files and print a summary table.
@@ -187,8 +201,16 @@ enum Commands {
         crashes: PathBuf,
     },
 
-    /// Offline-safe update command stub reserved for v2.0 versioned Brain 2 LoRA adapters.
-    Update,
+    /// Offline-first Brain 2 (Strategist) adapter manifest verification and management.
+    Update {
+        /// Verify SHA-256 checksums of a local Brain 2 `manifest.json` bundle.
+        #[arg(long)]
+        verify_manifest: Option<PathBuf>,
+
+        /// List and verify all Brain 2 adapter manifests under a directory.
+        #[arg(long)]
+        list_adapters: Option<PathBuf>,
+    },
 
     /// Replay a single input file against the target and report crash/sanitizer details.
     Repro {
@@ -251,6 +273,9 @@ struct FuzzConfig {
     bench_saliency: Option<usize>,
     mode: CliEngineMode,
     dict_path: Option<PathBuf>,
+    strategist_dir: Option<PathBuf>,
+    strategist_cmd: Option<String>,
+    stall_sec: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -341,6 +366,9 @@ fn main() -> ExitCode {
             bench_saliency,
             mode,
             dict,
+            strategist_dir,
+            strategist_cmd,
+            stall_sec,
         } => run_fuzz(&FuzzConfig {
             seeds_dir: seeds,
             model_path: model,
@@ -354,14 +382,26 @@ fn main() -> ExitCode {
             bench_saliency,
             mode,
             dict_path: dict,
+            strategist_dir,
+            strategist_cmd,
+            stall_sec,
         }),
         Commands::Triage { crashes } => run_triage(&crashes),
-        Commands::Update => {
-            let code = update::run_update();
-            if code == 0 {
-                Ok(())
+        Commands::Update {
+            verify_manifest,
+            list_adapters,
+        } => {
+            if let Some(mpath) = verify_manifest {
+                update::verify_manifest(&mpath).map(|_| ())
+            } else if let Some(dir) = list_adapters {
+                update::list_adapters(&dir).map(|_| ())
             } else {
-                Err(io::Error::other(format!("update exited with code {code}")))
+                let code = update::run_update();
+                if code == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(format!("update exited with code {code}")))
+                }
             }
         }
         Commands::Repro {
@@ -632,10 +672,13 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         ));
     }
 
-    let dict = match cfg.dict_path.as_deref() {
-        Some(path) => Some(TokenDictionary::from_file(path)?),
-        None => None,
+    let mut dict = match cfg.dict_path.as_deref() {
+        Some(path) => TokenDictionary::from_file(path)?,
+        None => TokenDictionary::new(),
     };
+    let mut strategist =
+        StrategistBridge::new(cfg.strategist_dir.clone(), cfg.strategist_cmd.clone());
+    let stall_threshold = Duration::from_secs(cfg.stall_sec.max(1));
     let mut corpus = Corpus::load_seeds(&cfg.seeds_dir)?;
 
     if let Some(bench_iters) = cfg.bench_saliency {
@@ -687,6 +730,7 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
     let duration = Duration::from_secs_f64(cfg.minutes * 60.0);
     let start = Instant::now();
     let mut last_report = start;
+    let mut last_edge_time = start;
 
     let mut total_execs: u64 = 0;
     let mut total_edges: u64 = 0;
@@ -742,8 +786,11 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
                         None
                     };
 
-                    let candidate =
-                        mutator.mutate_with_dict(base_seed, splice_donor, dict.as_ref());
+                    let candidate = mutator.mutate_with_dict(
+                        base_seed,
+                        splice_donor,
+                        if dict.is_empty() { None } else { Some(&dict) },
+                    );
                     corpus.record_fuzzed(base_idx);
                     let res = ffi::run_one(&candidate);
                     total_execs += 1;
@@ -828,6 +875,32 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         }
 
         bandit.update(arm, batch_new_edges, batch_cycles);
+        if batch_new_edges > 0 {
+            last_edge_time = Instant::now();
+        } else if strategist.is_enabled() && last_edge_time.elapsed() >= stall_threshold {
+            match strategist.on_stall(
+                &cfg.target_name,
+                total_execs,
+                total_edges,
+                &mut corpus,
+                &mut dict,
+                cfg.max_corpus,
+            ) {
+                Ok(st) if st.seeds_added > 0 || st.tokens_added > 0 => {
+                    println!(
+                        "strategist trigger #{}: injected seeds={} tokens={} (corpus={} dict={})",
+                        strategist.trigger_count(),
+                        st.seeds_added,
+                        st.tokens_added,
+                        corpus.len(),
+                        dict.len()
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => eprintln!("warning: strategist stall hook failed: {err}"),
+            }
+            last_edge_time = Instant::now();
+        }
 
         if last_report.elapsed() >= STATS_INTERVAL {
             let elapsed = start.elapsed();
@@ -1120,7 +1193,7 @@ mod tests {
         assert!(matches!(triage.command, Commands::Triage { .. }));
 
         let update = Cli::try_parse_from(["neurofuzz", "update"]).unwrap();
-        assert!(matches!(update.command, Commands::Update));
+        assert!(matches!(update.command, Commands::Update { .. }));
     }
 
     #[test]
@@ -1186,6 +1259,9 @@ mod tests {
             bench_saliency: None,
             mode: CliEngineMode::Auto,
             dict_path: None,
+            strategist_dir: None,
+            strategist_cmd: None,
+            stall_sec: 60,
         })
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
