@@ -422,7 +422,7 @@ fn main() {
             let cjson_obj = out_dir.join("cjson.o");
             compile_cpp(
                 &cjson_harness_cpp,
-                &[&cjson_dir],
+                &[&cjson_dir, &cjson_vendor_dir],
                 None,
                 &[],
                 &harness_obj,
