@@ -153,7 +153,7 @@ def train_qlora(
         "gradient_accumulation_steps": 4,
         "learning_rate": learning_rate,
         "lr_scheduler_type": "cosine",
-        "warmup_ratio": 0.05,
+        "warmup_steps": 20,
         "logging_steps": 10,
         "save_strategy": "no",
         "bf16": torch.cuda.is_bf16_supported(),
@@ -166,6 +166,7 @@ def train_qlora(
         elif "evaluation_strategy" in ta_params:
             ta_kwargs["evaluation_strategy"] = "epoch"
 
+    ta_kwargs = {k: v for k, v in ta_kwargs.items() if k in ta_params}
     train_args = TrainingArguments(**ta_kwargs)
     trainer = SFTTrainer(
         model=model,
