@@ -201,7 +201,7 @@ def run_local_server_with_meta(
     context: dict[str, Any],
     *,
     timeout: int = 60,
-    max_tokens: int = 256,
+    max_tokens: int = 512,
     strict_gguf: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Queries a persistent local `llama-server` over localhost HTTP (no cold GGUF reload)."""
@@ -275,7 +275,7 @@ def run_local_gguf_with_meta(
     context: dict[str, Any],
     *,
     timeout: int = 90,
-    max_tokens: int = 256,
+    max_tokens: int = 512,
     n_gpu_layers: int = 0,
     strict_gguf: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -377,7 +377,7 @@ def main() -> None:
     parser.add_argument("--llama-cli", default="llama-cli", help="Path to local llama.cpp CLI binary")
     parser.add_argument("--n-gpu-layers", type=int, default=0, help="GPU layers to offload (-ngl)")
     parser.add_argument("--timeout", type=int, default=90, help="Inference timeout in seconds")
-    parser.add_argument("--max-tokens", type=int, default=256, help="Max tokens for GGUF generation")
+    parser.add_argument("--max-tokens", type=int, default=512, help="Max tokens for GGUF generation")
     parser.add_argument("--strict-gguf", action="store_true", help="Fail instead of falling back to heuristic")
     parser.add_argument("--meta-jsonl", type=Path, default=None, help="Optional JSONL telemetry log")
     args = parser.parse_args()
