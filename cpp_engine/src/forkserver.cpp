@@ -263,9 +263,14 @@ bool is_digit(char c) noexcept {
     return c >= '0' && c <= '9';
 }
 
-// Hashes a crash line while stripping PID markers (==12345==) and ASLR hex addresses (0x7f...)
-// so identical bugs deduplicate deterministically across worker respawns.
-uint64_t hash_normalized_line(uint64_t h, const char* line, size_t len) noexcept {
+// Hashes a crash line while stripping PID markers (==12345==), ASLR hex addresses (0x7f...),
+// and optionally decimal operands so identical bugs deduplicate across inputs and worker respawns.
+uint64_t hash_normalized_line(
+    uint64_t h,
+    const char* line,
+    size_t len,
+    bool normalize_decimals = false
+) noexcept {
     size_t i = 0;
     while (i < len) {
         if (i + 2 < len && line[i] == '=' && line[i + 1] == '=') {
@@ -283,6 +288,13 @@ uint64_t hash_normalized_line(uint64_t h, const char* line, size_t len) noexcept
             h = fnv1a_byte(h, 'X');
             i += 2;
             while (i < len && is_hex_digit(line[i])) {
+                ++i;
+            }
+            continue;
+        }
+        if (normalize_decimals && is_digit(line[i])) {
+            h = fnv1a_byte(h, 'D');
+            while (i < len && is_digit(line[i])) {
                 ++i;
             }
             continue;
@@ -318,7 +330,15 @@ uint64_t compute_forkserver_crash_hash(int sig, const char* log, size_t log_len,
              (std::strstr(line, "    #2 ") != nullptr && static_cast<size_t>(std::strstr(line, "    #2 ") - line) < line_len));
 
         if (is_error_line) {
-            h = hash_normalized_line(h, line, line_len);
+            const char* rt = std::strstr(line, "runtime error:");
+            if (rt != nullptr && static_cast<size_t>(rt - line) < line_len) {
+                // Keep file:line:col exact, but normalize input-dependent decimal operands in the message.
+                const size_t prefix_len = std::min(line_len, static_cast<size_t>(rt - line) + 14u);
+                h = hash_normalized_line(h, line, prefix_len, false);
+                h = hash_normalized_line(h, line + prefix_len, line_len - prefix_len, true);
+            } else {
+                h = hash_normalized_line(h, line, line_len, false);
+            }
             used_sanitizer_sig = true;
         } else if (is_frame_line) {
             h = hash_normalized_line(h, line, line_len);
