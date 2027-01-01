@@ -1,0 +1,7 @@
+# zlib / gzip / deflate framing tokens
+zlib_default="\x78\x9c"
+zlib_best="\x78\xda"
+zlib_fast="\x78\x01"
+zlib_dict="\x78\xbb"
+gzip_magic="\x1f\x8b\x08\x00"
+deflate_stored="\x01\x00\x00\xff\xff"

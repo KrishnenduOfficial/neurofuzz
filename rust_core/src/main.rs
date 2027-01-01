@@ -5,7 +5,9 @@
 
 mod bandit;
 mod corpus;
+mod dict;
 mod ffi;
+mod minimize;
 mod mutator;
 mod triage;
 mod update;
@@ -25,6 +27,7 @@ use rand::{RngExt, SeedableRng};
 
 use crate::bandit::{Arm, Ucb1Bandit};
 use crate::corpus::Corpus;
+use crate::dict::TokenDictionary;
 use crate::ffi::{EngineMode, EngineSession, OnnxSaliencyHandle, BITMAP_SIZE};
 use crate::mutator::HavocMutator;
 use crate::triage::{CrashRecord, CrashTriager};
@@ -118,6 +121,10 @@ enum Commands {
         /// Execution isolation mode (`auto` picks `forkserver` for ASan/UBSan builds).
         #[arg(long, value_enum, default_value_t = CliEngineMode::Auto)]
         mode: CliEngineMode,
+
+        /// Optional AFL/libFuzzer-format token dictionary file for structured mutations.
+        #[arg(long)]
+        dict: Option<PathBuf>,
     },
 
     /// Run neural-guided fuzzing combining Brain 1 ONNX saliency with the UCB1 Bandit scheduler.
@@ -165,6 +172,10 @@ enum Commands {
         /// Execution isolation mode (`auto` picks `forkserver` for ASan/UBSan builds).
         #[arg(long, value_enum, default_value_t = CliEngineMode::Auto)]
         mode: CliEngineMode,
+
+        /// Optional AFL/libFuzzer-format token dictionary file for structured mutations.
+        #[arg(long)]
+        dict: Option<PathBuf>,
     },
 
     /// Read deduplicated `*.json` crash metadata files and print a summary table.
@@ -176,6 +187,52 @@ enum Commands {
 
     /// Offline-safe update command stub reserved for v2.0 versioned Brain 2 LoRA adapters.
     Update,
+
+    /// Replay a single input file against the target and report crash/sanitizer details.
+    Repro {
+        /// Path to the input file to replay.
+        #[arg(long)]
+        input: PathBuf,
+
+        /// Per-input execution timeout guard in milliseconds.
+        #[arg(long, default_value_t = DEFAULT_TIMEOUT_MS)]
+        timeout_ms: u32,
+
+        /// Execution isolation mode (`auto` picks `forkserver` for ASan/UBSan builds).
+        #[arg(long, value_enum, default_value_t = CliEngineMode::Auto)]
+        mode: CliEngineMode,
+
+        /// Return a non-zero exit code if the input does not reproduce a crash.
+        #[arg(long, default_value_t = false)]
+        expect_crash: bool,
+    },
+
+    /// Shrink a crashing input into a minimal PoC using delta-debugging (`ddmin`).
+    Minimize {
+        /// Path to the crashing input file to minimize.
+        #[arg(long)]
+        input: PathBuf,
+
+        /// Destination path for the minimized crashing PoC.
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Per-input execution timeout guard in milliseconds.
+        #[arg(long, default_value_t = DEFAULT_TIMEOUT_MS)]
+        timeout_ms: u32,
+
+        /// Execution isolation mode (`auto` picks `forkserver` for ASan/UBSan builds).
+        #[arg(long, value_enum, default_value_t = CliEngineMode::Auto)]
+        mode: CliEngineMode,
+
+        /// Require minimized candidates to preserve the exact 64-bit crash hash (not just signal).
+        #[arg(long, default_value_t = false)]
+        same_hash: bool,
+
+        /// Maximum target executions allowed during minimization.
+        #[arg(long, default_value_t = 4_000)]
+        max_iters: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -191,6 +248,7 @@ struct FuzzConfig {
     target_name: String,
     bench_saliency: Option<usize>,
     mode: CliEngineMode,
+    dict_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -253,6 +311,7 @@ fn main() -> ExitCode {
             timeout_ms,
             max_pairs,
             mode,
+            dict,
         } => {
             let crashes_dir = crashes.unwrap_or_else(|| out.join("crashes"));
             run_warmup(
@@ -264,6 +323,7 @@ fn main() -> ExitCode {
                 timeout_ms,
                 max_pairs,
                 mode,
+                dict.as_deref(),
             )
         }
         Commands::Fuzz {
@@ -278,6 +338,7 @@ fn main() -> ExitCode {
             target_name,
             bench_saliency,
             mode,
+            dict,
         } => run_fuzz(&FuzzConfig {
             seeds_dir: seeds,
             model_path: model,
@@ -290,6 +351,7 @@ fn main() -> ExitCode {
             target_name,
             bench_saliency,
             mode,
+            dict_path: dict,
         }),
         Commands::Triage { crashes } => run_triage(&crashes),
         Commands::Update => {
@@ -300,6 +362,27 @@ fn main() -> ExitCode {
                 Err(io::Error::other(format!("update exited with code {code}")))
             }
         }
+        Commands::Repro {
+            input,
+            timeout_ms,
+            mode,
+            expect_crash,
+        } => minimize::run_repro(&input, timeout_ms, mode.resolve(), expect_crash),
+        Commands::Minimize {
+            input,
+            out,
+            timeout_ms,
+            mode,
+            same_hash,
+            max_iters,
+        } => minimize::run_minimize(
+            &input,
+            &out,
+            timeout_ms,
+            mode.resolve(),
+            same_hash,
+            max_iters,
+        ),
     };
 
     match result {
@@ -348,6 +431,7 @@ fn run_warmup(
     timeout_ms: u32,
     max_pairs: usize,
     mode: CliEngineMode,
+    dict_path: Option<&Path>,
 ) -> io::Result<()> {
     if !minutes.is_finite() || minutes <= 0.0 {
         return Err(io::Error::new(
@@ -358,6 +442,10 @@ fn run_warmup(
 
     fs::create_dir_all(out_dir)?;
 
+    let dict = match dict_path {
+        Some(path) => Some(TokenDictionary::from_file(path)?),
+        None => None,
+    };
     let mut corpus = Corpus::load_seeds(seeds_dir)?;
     let resolved_mode = mode.resolve();
     let _engine_session =
@@ -430,7 +518,7 @@ fn run_warmup(
             None
         };
 
-        let candidate = mutator.mutate(base_seed, splice_donor);
+        let candidate = mutator.mutate_with_dict(base_seed, splice_donor, dict.as_ref());
         let res = ffi::run_one(&candidate);
         total_execs += 1;
 
@@ -542,6 +630,10 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         ));
     }
 
+    let dict = match cfg.dict_path.as_deref() {
+        Some(path) => Some(TokenDictionary::from_file(path)?),
+        None => None,
+    };
     let mut corpus = Corpus::load_seeds(&cfg.seeds_dir)?;
 
     if let Some(bench_iters) = cfg.bench_saliency {
@@ -648,7 +740,8 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
                         None
                     };
 
-                    let candidate = mutator.mutate(base_seed, splice_donor);
+                    let candidate =
+                        mutator.mutate_with_dict(base_seed, splice_donor, dict.as_ref());
                     corpus.record_fuzzed(base_idx);
                     let res = ffi::run_one(&candidate);
                     total_execs += 1;
@@ -1090,6 +1183,7 @@ mod tests {
             target_name: "cjson".to_string(),
             bench_saliency: None,
             mode: CliEngineMode::Auto,
+            dict_path: None,
         })
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);

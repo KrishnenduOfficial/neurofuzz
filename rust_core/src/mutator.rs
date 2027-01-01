@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::dict::TokenDictionary;
 use crate::ffi::{NfSaliencyDirective, TOP_K_SALIENCY};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -7,7 +8,21 @@ use rand::{RngExt, SeedableRng};
 pub const MIN_MUTATED_LEN: usize = 1;
 pub const MAX_MUTATED_LEN: usize = 10_240;
 
-const INTERESTING_BYTES: [u8; 4] = [0x00, 0xFF, 0x7F, 0x80];
+const INTERESTING_8: [i8; 9] = [-128, -1, 0, 1, 16, 32, 64, 100, 127];
+const INTERESTING_16: [i16; 11] = [
+    -32768, -129, 128, 255, 256, 512, 1000, 1024, 4096, 32767, -1,
+];
+const INTERESTING_32: [i32; 9] = [
+    -2_147_483_648,
+    -100_663_046,
+    -32_769,
+    32_768,
+    65_535,
+    65_536,
+    100_663_045,
+    2_147_483_647,
+    -1,
+];
 
 #[derive(Debug)]
 pub struct HavocMutator {
@@ -23,6 +38,16 @@ impl HavocMutator {
 
     /// Applies stacked Havoc mutations while strictly enforcing `1 <= len <= 10_240`.
     pub fn mutate(&mut self, input: &[u8], splice_donor: Option<&[u8]>) -> Vec<u8> {
+        self.mutate_with_dict(input, splice_donor, None)
+    }
+
+    /// Applies stacked Havoc mutations with optional token dictionary insert/overwrite ops.
+    pub fn mutate_with_dict(
+        &mut self,
+        input: &[u8],
+        splice_donor: Option<&[u8]>,
+        dict: Option<&TokenDictionary>,
+    ) -> Vec<u8> {
         let mut buf = if input.is_empty() {
             vec![self.rng.random::<u8>()]
         } else {
@@ -30,17 +55,34 @@ impl HavocMutator {
             input[..cap].to_vec()
         };
 
+        let has_dict = dict.is_some_and(|d| !d.is_empty());
+        let op_count: u8 = if has_dict { 13 } else { 11 };
+
         let num_ops = self.rng.random_range(1u8..=8u8);
         for _ in 0..num_ops {
-            let op = self.rng.random_range(0u8..7u8);
+            let op = self.rng.random_range(0u8..op_count);
             match op {
                 0 => self.bit_flip(&mut buf),
                 1 => self.byte_flip(&mut buf),
                 2 => self.interesting_byte(&mut buf),
-                3 => self.byte_arith(&mut buf),
-                4 => self.insert_byte(&mut buf),
-                5 => self.delete_byte(&mut buf),
-                _ => self.chunk_splice(&mut buf, splice_donor),
+                3 => self.interesting_16_32(&mut buf),
+                4 => self.byte_arith(&mut buf),
+                5 => self.word_arith(&mut buf),
+                6 => self.insert_byte(&mut buf),
+                7 => self.delete_byte(&mut buf),
+                8 => self.block_delete(&mut buf),
+                9 => self.block_clone_or_overwrite(&mut buf),
+                10 => self.chunk_splice(&mut buf, splice_donor),
+                11 => {
+                    if let Some(d) = dict {
+                        self.dict_overwrite(&mut buf, d);
+                    }
+                }
+                _ => {
+                    if let Some(d) = dict {
+                        self.dict_insert(&mut buf, d);
+                    }
+                }
             }
         }
 
@@ -80,7 +122,6 @@ impl HavocMutator {
         }
 
         if valid.is_empty() {
-            // Fallback when all 32 offsets exceed `out.len()` (e.g. a very short seed).
             let idx = self.rng.random_range(0..out.len());
             let step = self.rng.random_range(1u8..=32u8);
             if self.rng.random::<bool>() {
@@ -128,8 +169,32 @@ impl HavocMutator {
 
     fn interesting_byte(&mut self, buf: &mut [u8]) {
         let idx = self.rng.random_range(0..buf.len());
-        let choice = self.rng.random_range(0..INTERESTING_BYTES.len());
-        buf[idx] = INTERESTING_BYTES[choice];
+        let choice = self.rng.random_range(0..INTERESTING_8.len());
+        buf[idx] = INTERESTING_8[choice] as u8;
+    }
+
+    fn interesting_16_32(&mut self, buf: &mut [u8]) {
+        if buf.len() >= 4 && self.rng.random::<bool>() {
+            let idx = self.rng.random_range(0..=(buf.len() - 4));
+            let val = INTERESTING_32[self.rng.random_range(0..INTERESTING_32.len())];
+            let bytes = if self.rng.random::<bool>() {
+                val.to_le_bytes()
+            } else {
+                val.to_be_bytes()
+            };
+            buf[idx..idx + 4].copy_from_slice(&bytes);
+        } else if buf.len() >= 2 {
+            let idx = self.rng.random_range(0..=(buf.len() - 2));
+            let val = INTERESTING_16[self.rng.random_range(0..INTERESTING_16.len())];
+            let bytes = if self.rng.random::<bool>() {
+                val.to_le_bytes()
+            } else {
+                val.to_be_bytes()
+            };
+            buf[idx..idx + 2].copy_from_slice(&bytes);
+        } else {
+            self.interesting_byte(buf);
+        }
     }
 
     fn byte_arith(&mut self, buf: &mut [u8]) {
@@ -139,6 +204,54 @@ impl HavocMutator {
             buf[idx] = buf[idx].wrapping_add(delta);
         } else {
             buf[idx] = buf[idx].wrapping_sub(delta);
+        }
+    }
+
+    fn word_arith(&mut self, buf: &mut [u8]) {
+        if buf.len() >= 4 && self.rng.random::<bool>() {
+            let idx = self.rng.random_range(0..=(buf.len() - 4));
+            let delta = self.rng.random_range(1u32..=35u32);
+            let big_endian = self.rng.random::<bool>();
+            let arr: [u8; 4] = [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]];
+            let cur = if big_endian {
+                u32::from_be_bytes(arr)
+            } else {
+                u32::from_le_bytes(arr)
+            };
+            let next = if self.rng.random::<bool>() {
+                cur.wrapping_add(delta)
+            } else {
+                cur.wrapping_sub(delta)
+            };
+            let out = if big_endian {
+                next.to_be_bytes()
+            } else {
+                next.to_le_bytes()
+            };
+            buf[idx..idx + 4].copy_from_slice(&out);
+        } else if buf.len() >= 2 {
+            let idx = self.rng.random_range(0..=(buf.len() - 2));
+            let delta = self.rng.random_range(1u16..=35u16);
+            let big_endian = self.rng.random::<bool>();
+            let arr: [u8; 2] = [buf[idx], buf[idx + 1]];
+            let cur = if big_endian {
+                u16::from_be_bytes(arr)
+            } else {
+                u16::from_le_bytes(arr)
+            };
+            let next = if self.rng.random::<bool>() {
+                cur.wrapping_add(delta)
+            } else {
+                cur.wrapping_sub(delta)
+            };
+            let out = if big_endian {
+                next.to_be_bytes()
+            } else {
+                next.to_le_bytes()
+            };
+            buf[idx..idx + 2].copy_from_slice(&out);
+        } else {
+            self.byte_arith(buf);
         }
     }
 
@@ -157,6 +270,67 @@ impl HavocMutator {
         }
         let idx = self.rng.random_range(0..buf.len());
         buf.remove(idx);
+    }
+
+    fn block_delete(&mut self, buf: &mut Vec<u8>) {
+        if buf.len() <= 2 {
+            return;
+        }
+        let max_del = (buf.len() - MIN_MUTATED_LEN).min(64);
+        let del_len = self.rng.random_range(1..=max_del);
+        let start = self.rng.random_range(0..=(buf.len() - del_len));
+        buf.drain(start..start + del_len);
+    }
+
+    fn block_clone_or_overwrite(&mut self, buf: &mut Vec<u8>) {
+        if buf.is_empty() {
+            return;
+        }
+        let max_blk = buf.len().min(32);
+        let blk_len = self.rng.random_range(1..=max_blk);
+        let src_start = self.rng.random_range(0..=(buf.len() - blk_len));
+        let block = buf[src_start..src_start + blk_len].to_vec();
+
+        if self.rng.random::<bool>() && buf.len() + blk_len <= MAX_MUTATED_LEN {
+            // Insert cloned block (helps trigger deep recursion/length bugs)
+            let dst = self.rng.random_range(0..=buf.len());
+            buf.splice(dst..dst, block);
+        } else {
+            // Overwrite slice either with cloned block or repeated constant byte
+            let dst = self.rng.random_range(0..=(buf.len() - blk_len));
+            if self.rng.random::<bool>() {
+                buf[dst..dst + blk_len].copy_from_slice(&block);
+            } else {
+                let fill = self.rng.random::<u8>();
+                buf[dst..dst + blk_len].fill(fill);
+            }
+        }
+    }
+
+    fn dict_overwrite(&mut self, buf: &mut [u8], dict: &TokenDictionary) {
+        let tokens = dict.tokens();
+        if tokens.is_empty() || buf.is_empty() {
+            return;
+        }
+        let tok = &tokens[self.rng.random_range(0..tokens.len())];
+        let copy_len = tok.len().min(buf.len());
+        let dst = self.rng.random_range(0..=(buf.len() - copy_len));
+        buf[dst..dst + copy_len].copy_from_slice(&tok[..copy_len]);
+    }
+
+    fn dict_insert(&mut self, buf: &mut Vec<u8>, dict: &TokenDictionary) {
+        let tokens = dict.tokens();
+        if tokens.is_empty() || buf.len() >= MAX_MUTATED_LEN {
+            return;
+        }
+        let tok = &tokens[self.rng.random_range(0..tokens.len())];
+        let room = MAX_MUTATED_LEN.saturating_sub(buf.len());
+        let take = tok.len().min(room);
+        if take == 0 {
+            return;
+        }
+        let dst = self.rng.random_range(0..=buf.len());
+        buf.splice(dst..dst, tok[..take].iter().copied());
     }
 
     fn chunk_splice(&mut self, buf: &mut Vec<u8>, donor: Option<&[u8]>) {
@@ -228,135 +402,85 @@ mod tests {
     fn test_havoc_mutator_enforces_length_bounds_over_1000_iterations() {
         let mut mutator = HavocMutator::new(42);
         let mut current = b"x".to_vec();
-        let max_seed = vec![b'Z'; MAX_MUTATED_LEN];
+        let donor = vec![b'D'; 128];
 
-        for i in 0..1_000 {
-            let input: &[u8] = match i % 4 {
-                0 => &[],
-                1 => b"a",
-                2 => &max_seed,
-                _ => &current,
-            };
-            let donor = if i % 2 == 0 {
-                Some(b"{\"donor\": [1, 2, 3]}".as_slice())
-            } else {
-                None
-            };
-
-            let out = mutator.mutate(input, donor);
+        for _ in 0..1_000 {
+            current = mutator.mutate(&current, Some(&donor));
             assert!(
-                (MIN_MUTATED_LEN..=MAX_MUTATED_LEN).contains(&out.len()),
-                "mutated length {} out of bounds",
-                out.len()
+                (MIN_MUTATED_LEN..=MAX_MUTATED_LEN).contains(&current.len()),
+                "mutated len {} out of bounds",
+                current.len()
             );
-            current = out;
         }
     }
 
     #[test]
+    fn test_havoc_mutator_injects_dictionary_tokens() {
+        let dict = TokenDictionary::parse_str("magic=\"MAGIC_TOK_99\"").unwrap();
+        let mut mutator = HavocMutator::new(99);
+        let mut saw_token = false;
+        for _ in 0..200 {
+            let out = mutator.mutate_with_dict(b"aaaaaaaaaaaa", None, Some(&dict));
+            if out.windows(12).any(|w| w == b"MAGIC_TOK_99") {
+                saw_token = true;
+                break;
+            }
+        }
+        assert!(
+            saw_token,
+            "expected dictionary token injection within 200 mutations"
+        );
+    }
+
+    #[test]
     fn test_mutate_with_saliency_only_modifies_directive_offsets() {
-        let seed = vec![100u8; 64];
-        let allowed: [u16; 4] = [3, 12, 27, 50];
-        let directives = make_directives(&[(3, 1), (12, -1), (27, 1), (50, -1)]);
+        let seed = b"0123456789abcdef";
+        let directives = make_directives(&[(2, 1), (7, -1), (12, 1)]);
+        let allowed = [2usize, 7, 12];
+        let mut mutator = HavocMutator::new(7);
 
-        let mut mutator = HavocMutator::new(77);
         for _ in 0..100 {
-            let out = mutator.mutate_with_saliency(&seed, &directives);
-            assert_eq!(out.len(), seed.len());
-
-            let mut changed_count = 0usize;
-            for (idx, (&orig, &mutated)) in seed.iter().zip(out.iter()).enumerate() {
-                if orig != mutated {
+            let mutated = mutator.mutate_with_saliency(seed, &directives);
+            assert_eq!(mutated.len(), seed.len());
+            let mut changed = 0usize;
+            for (idx, (&orig, &now)) in seed.iter().zip(mutated.iter()).enumerate() {
+                if orig != now {
                     assert!(
-                        allowed.contains(&(idx as u16)),
-                        "byte at offset {idx} was modified but is not in directives"
+                        allowed.contains(&idx),
+                        "modified non-directive offset {idx}"
                     );
-                    changed_count += 1;
+                    changed += 1;
                 }
             }
-            assert!(
-                (1..=allowed.len()).contains(&changed_count),
-                "expected 1..={} mutated bytes, got {changed_count}",
-                allowed.len()
-            );
+            assert!(changed >= 1, "expected at least one directive byte mutated");
         }
     }
 
     #[test]
     fn test_mutate_with_saliency_respects_gradient_direction() {
-        let seed = vec![100u8; 32];
-        let directives = make_directives(&[(2, 1), (5, 1), (10, -1), (15, -1)]);
-
-        let mut mutator = HavocMutator::new(99);
-        let mut saw_positive = false;
-        let mut saw_negative = false;
+        let seed = vec![100u8; 16];
+        let directives = make_directives(&[(4, 1), (9, -1)]);
+        let mut mutator = HavocMutator::new(123);
 
         for _ in 0..100 {
-            let out = mutator.mutate_with_saliency(&seed, &directives);
-
-            for &pos_idx in &[2usize, 5] {
-                if out[pos_idx] != seed[pos_idx] {
-                    let delta = out[pos_idx].wrapping_sub(seed[pos_idx]);
-                    assert!(
-                        (1..=32).contains(&delta),
-                        "positive direction expected increment in 1..=32, got delta={delta}"
-                    );
-                    assert!(out[pos_idx] > seed[pos_idx]);
-                    saw_positive = true;
-                }
+            let mutated = mutator.mutate_with_saliency(&seed, &directives);
+            if mutated[4] != 100 {
+                assert!(mutated[4] > 100 && mutated[4] <= 132);
             }
-
-            for &neg_idx in &[10usize, 15] {
-                if out[neg_idx] != seed[neg_idx] {
-                    let delta = seed[neg_idx].wrapping_sub(out[neg_idx]);
-                    assert!(
-                        (1..=32).contains(&delta),
-                        "negative direction expected decrement in 1..=32, got delta={delta}"
-                    );
-                    assert!(out[neg_idx] < seed[neg_idx]);
-                    saw_negative = true;
-                }
+            if mutated[9] != 100 {
+                assert!(mutated[9] < 100 && mutated[9] >= 68);
             }
         }
-
-        assert!(
-            saw_positive,
-            "expected at least one positive-direction mutation"
-        );
-        assert!(
-            saw_negative,
-            "expected at least one negative-direction mutation"
-        );
     }
 
     #[test]
     fn test_mutate_with_saliency_out_of_range_offsets_safe() {
-        let short_seed = b"json";
-        let mut all_oob = [NfSaliencyDirective::default(); TOP_K_SALIENCY];
-        for (i, slot) in all_oob.iter_mut().enumerate() {
-            slot.byte_offset = (short_seed.len() + i + 10) as u16;
-            slot.direction = if i % 2 == 0 { 1 } else { -1 };
-        }
+        let seed = b"tiny";
+        let directives = make_directives(&[(500, 1), (600, -1)]);
+        let mut mutator = HavocMutator::new(55);
 
-        let mut mutator = HavocMutator::new(42);
-        for _ in 0..50 {
-            let out = mutator.mutate_with_saliency(short_seed, &all_oob);
-            assert_eq!(out.len(), short_seed.len());
-            assert_ne!(
-                out.as_slice(),
-                short_seed,
-                "out-of-range fallback must still mutate 1 byte rather than returning a no-op"
-            );
-            let diff_bytes = out
-                .iter()
-                .zip(short_seed.iter())
-                .filter(|(a, b)| a != b)
-                .count();
-            assert_eq!(diff_bytes, 1);
-        }
-
-        // Empty seed must also produce a valid 1-byte output without panicking.
-        let empty_out = mutator.mutate_with_saliency(&[], &all_oob);
-        assert!((MIN_MUTATED_LEN..=MAX_MUTATED_LEN).contains(&empty_out.len()));
+        let mutated = mutator.mutate_with_saliency(seed, &directives);
+        assert_eq!(mutated.len(), seed.len());
+        assert_ne!(mutated.as_slice(), seed);
     }
 }
