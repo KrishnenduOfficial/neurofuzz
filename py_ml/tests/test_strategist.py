@@ -103,3 +103,57 @@ def test_strategist_llama_server_mode_parses_strict_json() -> None:
     assert res["tokens"] == ["1e309", "\\u0000"]
     assert res["seeds_hex"] == ["7b2261223a317d"]
     assert seen_payloads[0]["response_format"]["type"] == "json_schema"
+
+
+def test_universal_dataset_is_balanced_clean_and_disjoint_from_holdout() -> None:
+    from strategist_dataset import (
+        HOLDOUT_FAMILIES,
+        TRAIN_FAMILIES,
+        build_holdout_eval_suite,
+        build_universal_dataset,
+        is_noisy_blob,
+    )
+
+    assert set(TRAIN_FAMILIES).isdisjoint(set(HOLDOUT_FAMILIES))
+    train_ex, val_ex = build_universal_dataset(examples_per_family=24, val_per_family=4, seed=42)
+    assert len(train_ex) == len(TRAIN_FAMILIES) * 24
+    assert len(val_ex) == len(TRAIN_FAMILIES) * 4
+
+    seen_targets = set()
+    for ex in train_ex + val_ex:
+        user_obj = json.loads(ex["messages"][1]["content"])
+        asst_obj = json.loads(ex["messages"][2]["content"])
+        seen_targets.add(user_obj["target"])
+        assert user_obj["target"] not in HOLDOUT_FAMILIES
+        assert 1 <= len(asst_obj["tokens"]) <= 8
+        assert 1 <= len(asst_obj["seeds_hex"]) <= 2
+        for h in asst_obj["seeds_hex"]:
+            raw = bytes.fromhex(h)
+            assert 1 <= len(raw) <= 64
+            assert not is_noisy_blob(raw)
+
+    assert seen_targets == set(TRAIN_FAMILIES)
+
+    suite = build_holdout_eval_suite()
+    unseen_targets = {item["target"] for item in suite if item["split"] == "unseen_holdout"}
+    assert unseen_targets == set(HOLDOUT_FAMILIES)
+
+
+def test_noise_filter_rejects_repetitive_havoc_junk() -> None:
+    from strategist_dataset import is_noisy_blob
+
+    assert is_noisy_blob(b"\x0e" * 24)
+    assert is_noisy_blob(b"8" * 32)
+    assert not is_noisy_blob(b'{"a":[null,true,false,-0]}')
+    assert not is_noisy_blob(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+
+
+def test_strategist_json_schema_avoids_gbnf_length_explosion() -> None:
+    from strategist_infer import STRATEGIST_SCHEMA_DICT
+
+    tok_schema = STRATEGIST_SCHEMA_DICT["properties"]["tokens"]
+    seed_schema = STRATEGIST_SCHEMA_DICT["properties"]["seeds_hex"]
+    for sub in (tok_schema, seed_schema):
+        assert "minItems" not in sub
+        assert "maxItems" not in sub
+        assert "maxLength" not in sub["items"]

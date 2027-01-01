@@ -36,15 +36,11 @@ STRATEGIST_SCHEMA_DICT: dict[str, Any] = {
     "properties": {
         "tokens": {
             "type": "array",
-            "items": {"type": "string", "maxLength": 20},
-            "minItems": 1,
-            "maxItems": 8,
+            "items": {"type": "string"},
         },
         "seeds_hex": {
             "type": "array",
-            "items": {"type": "string", "maxLength": 48},
-            "minItems": 1,
-            "maxItems": 2,
+            "items": {"type": "string"},
         },
     },
     "required": ["tokens", "seeds_hex"],
@@ -190,12 +186,13 @@ def _extract_strategist_json(raw_text: str) -> dict[str, Any] | None:
             valid_seeds.append(h)
         except ValueError:
             continue
-    tokens = [str(t) for t in raw_tokens if str(t)][:32]
+    tokens = [str(t)[:24] for t in raw_tokens if str(t).strip()][:12]
+    valid_seeds = [h[:128] for h in valid_seeds if h][:4]
     if not tokens and not valid_seeds:
         return None
     return {
         "tokens": tokens,
-        "seeds_hex": valid_seeds[:16],
+        "seeds_hex": valid_seeds,
     }
 
 
