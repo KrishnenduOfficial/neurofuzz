@@ -1,9 +1,10 @@
-"""Offline stall-triggered Brain 2 (Strategist) inference bridge for NeuroFuzz v2.0.
+"""Offline stall-triggered Brain 2 (Strategist) inference bridge for NeuroFuzz v2.1.
 
-Invoked by `neurofuzz fuzz --strategist-cmd ...` only when coverage stalls.
-Supports:
-  1. Local `llama-cli` GGUF inference (`--gguf <model.gguf> --llama-cli <path>`), or
-  2. Deterministic offline structural mutation fallback when no GGUF is supplied.
+Invoked asynchronously by `neurofuzz fuzz --strategist-cmd ...` only when coverage stalls.
+Supports three offline backends (in priority order):
+  1. Persistent local `llama-server` HTTP endpoint (`--server-url http://127.0.0.1:8080`),
+  2. One-shot local `llama-cli` GGUF invocation (`--gguf <model.gguf> --llama-cli <path> [--n-gpu-layers N]`),
+  3. Deterministic zero-dependency heuristic fallback.
 Writes strict JSON (`{"tokens": [...], "seeds_hex": [...]}`) to `--out`.
 """
 
@@ -14,6 +15,8 @@ import json
 import os
 import re
 import subprocess
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -28,28 +31,27 @@ SYSTEM_PROMPT = (
     "`seeds_hex` (list of hex-encoded structural boundary inputs to break coverage stalls)."
 )
 
-STRATEGIST_JSON_SCHEMA = json.dumps(
-    {
-        "type": "object",
-        "properties": {
-            "tokens": {
-                "type": "array",
-                "items": {"type": "string", "maxLength": 20},
-                "minItems": 1,
-                "maxItems": 8,
-            },
-            "seeds_hex": {
-                "type": "array",
-                "items": {"type": "string", "maxLength": 48},
-                "minItems": 1,
-                "maxItems": 2,
-            },
+STRATEGIST_SCHEMA_DICT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "tokens": {
+            "type": "array",
+            "items": {"type": "string", "maxLength": 20},
+            "minItems": 1,
+            "maxItems": 8,
         },
-        "required": ["tokens", "seeds_hex"],
-        "additionalProperties": False,
+        "seeds_hex": {
+            "type": "array",
+            "items": {"type": "string", "maxLength": 48},
+            "minItems": 1,
+            "maxItems": 2,
+        },
     },
-    separators=(",", ":"),
-)
+    "required": ["tokens", "seeds_hex"],
+    "additionalProperties": False,
+}
+
+STRATEGIST_JSON_SCHEMA = json.dumps(STRATEGIST_SCHEMA_DICT, separators=(",", ":"))
 
 
 def _detect_cpu_threads(cap: int = 7, reserve_cpus: int = 1) -> int:
@@ -93,6 +95,9 @@ def heuristic_stall_break(context: dict[str, Any]) -> dict[str, Any]:
     elif "xml" in target:
         tokens = ["<?xml", "<!DOCTYPE", "<!ENTITY", "<![CDATA[", "xmlns"]
         seeds = [b"<?xml version='1.0'?><!DOCTYPE a [<!ENTITY x '1'>]><a>&x;</a>"]
+    elif "sql" in target:
+        tokens = ["SELECT", "UNION", "PRAGMA", "TRIGGER", "RECURSIVE", "VACUUM"]
+        seeds = [b"CREATE TABLE t(a INT); WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 8) SELECT * FROM c;"]
     else:
         tokens = ["\x00\x00\x00\x00", "\xff\xff\xff\xff"]
         if samples_hex:
@@ -194,6 +199,79 @@ def _extract_strategist_json(raw_text: str) -> dict[str, Any] | None:
     }
 
 
+def run_local_server_with_meta(
+    server_url: str,
+    context: dict[str, Any],
+    *,
+    timeout: int = 60,
+    max_tokens: int = 256,
+    strict_gguf: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Queries a persistent local `llama-server` over localhost HTTP (no cold GGUF reload)."""
+    user_payload = _normalize_user_payload(context)
+    user_prompt = json.dumps(user_payload, sort_keys=True)
+    endpoint = f"{server_url.rstrip('/')}/v1/chat/completions"
+
+    body = {
+        "model": "neurofuzz-strategist",
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.2,
+        "max_tokens": max_tokens,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "strategist_output",
+                "strict": True,
+                "schema": STRATEGIST_SCHEMA_DICT,
+            },
+        },
+    }
+
+    meta: dict[str, Any] = {
+        "source": "heuristic_fallback",
+        "backend": "llama_server",
+        "threads": None,
+        "error": None,
+        "raw_preview": "",
+    }
+    try:
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp_raw = resp.read().decode("utf-8", errors="replace")
+        resp_obj = json.loads(resp_raw)
+        choices = resp_obj.get("choices") or []
+        content = ""
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            content = str(msg.get("content", ""))
+        meta["raw_preview"] = _ANSI_RE.sub("", content)[-320:]
+        parsed = _extract_strategist_json(content)
+        if parsed is not None:
+            meta["source"] = "gguf"
+            return parsed, meta
+        meta["error"] = "no_valid_strategist_json_in_server_output"
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[-320:]
+        meta["error"] = f"HTTPError(status={exc.code})"
+        meta["raw_preview"] = _ANSI_RE.sub("", err_body)
+    except Exception as exc:
+        meta["error"] = f"{type(exc).__name__}: {exc}"
+
+    if strict_gguf:
+        raise RuntimeError(
+            f"Strict llama-server inference failed ({meta['error']}): {meta['raw_preview']}"
+        )
+    return heuristic_stall_break(context), meta
+
+
 def run_local_gguf_with_meta(
     llama_cli: str,
     gguf_path: Path,
@@ -201,6 +279,7 @@ def run_local_gguf_with_meta(
     *,
     timeout: int = 90,
     max_tokens: int = 256,
+    n_gpu_layers: int = 0,
     strict_gguf: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     user_payload = _normalize_user_payload(context)
@@ -223,6 +302,9 @@ def run_local_gguf_with_meta(
         "-p",
         user_prompt,
     ]
+    if n_gpu_layers != 0:
+        if "--gpu-layers" in help_text or "-ngl" in help_text:
+            cmd.extend(["-ngl", str(n_gpu_layers)])
     if "--system-prompt" in help_text:
         cmd.extend(["--system-prompt", SYSTEM_PROMPT])
     elif "-sys" in help_text:
@@ -244,7 +326,9 @@ def run_local_gguf_with_meta(
 
     meta: dict[str, Any] = {
         "source": "heuristic_fallback",
+        "backend": "llama_cli",
         "threads": threads,
+        "n_gpu_layers": n_gpu_layers,
         "error": None,
         "raw_preview": "",
     }
@@ -287,27 +371,42 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Offline Brain 2 Strategist stall-breaker")
     parser.add_argument("--context", required=True, type=Path, help="Stall context JSON from neurofuzz")
     parser.add_argument("--out", required=True, type=Path, help="Output JSON with tokens & seeds_hex")
+    parser.add_argument(
+        "--server-url",
+        default=None,
+        help="Optional persistent local llama-server base URL (e.g. http://127.0.0.1:8080)",
+    )
     parser.add_argument("--gguf", type=Path, default=None, help="Optional local Q4_K_M GGUF model")
     parser.add_argument("--llama-cli", default="llama-cli", help="Path to local llama.cpp CLI binary")
-    parser.add_argument("--timeout", type=int, default=90, help="GGUF subprocess timeout in seconds")
+    parser.add_argument("--n-gpu-layers", type=int, default=0, help="GPU layers to offload (-ngl)")
+    parser.add_argument("--timeout", type=int, default=90, help="Inference timeout in seconds")
     parser.add_argument("--max-tokens", type=int, default=256, help="Max tokens for GGUF generation")
     parser.add_argument("--strict-gguf", action="store_true", help="Fail instead of falling back to heuristic")
     parser.add_argument("--meta-jsonl", type=Path, default=None, help="Optional JSONL telemetry log")
     args = parser.parse_args()
 
     ctx = json.loads(args.context.read_text(encoding="utf-8"))
-    if args.gguf and args.gguf.is_file():
+    if args.server_url:
+        result, meta = run_local_server_with_meta(
+            args.server_url,
+            ctx,
+            timeout=args.timeout,
+            max_tokens=args.max_tokens,
+            strict_gguf=args.strict_gguf,
+        )
+    elif args.gguf and args.gguf.is_file():
         result, meta = run_local_gguf_with_meta(
             args.llama_cli,
             args.gguf,
             ctx,
             timeout=args.timeout,
             max_tokens=args.max_tokens,
+            n_gpu_layers=args.n_gpu_layers,
             strict_gguf=args.strict_gguf,
         )
     else:
         result = heuristic_stall_break(ctx)
-        meta = {"source": "heuristic", "error": None, "raw_preview": ""}
+        meta = {"source": "heuristic", "backend": "heuristic", "error": None, "raw_preview": ""}
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

@@ -45,3 +45,61 @@ def test_strategist_offline_heuristic_returns_tokens_and_seeds() -> None:
     assert len(res["tokens"]) >= 3
     assert len(res["seeds_hex"]) >= 1
     assert bytes.fromhex(res["seeds_hex"][0]).startswith(b"{")
+
+
+def test_strategist_llama_server_mode_parses_strict_json() -> None:
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from strategist_infer import run_local_server_with_meta
+
+    seen_payloads: list[dict] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            seen_payloads.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            resp = {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "tokens": ["1e309", "\\u0000"],
+                                    "seeds_hex": ["7b2261223a317d"],
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+            body = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        res, meta = run_local_server_with_meta(
+            f"http://127.0.0.1:{port}",
+            {"target": "cjson", "sample_seeds_hex": ["7b7d"]},
+            timeout=5,
+            strict_gguf=True,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert meta["source"] == "gguf"
+    assert meta["backend"] == "llama_server"
+    assert res["tokens"] == ["1e309", "\\u0000"]
+    assert res["seeds_hex"] == ["7b2261223a317d"]
+    assert seen_payloads[0]["response_format"]["type"] == "json_schema"
