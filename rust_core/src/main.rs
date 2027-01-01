@@ -19,13 +19,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
 use crate::bandit::{Arm, Ucb1Bandit};
 use crate::corpus::Corpus;
-use crate::ffi::{OnnxSaliencyHandle, BITMAP_SIZE};
+use crate::ffi::{EngineMode, EngineSession, OnnxSaliencyHandle, BITMAP_SIZE};
 use crate::mutator::HavocMutator;
 use crate::triage::{CrashRecord, CrashTriager};
 
@@ -45,6 +45,32 @@ const STATS_INTERVAL: Duration = Duration::from_secs(5);
 const TELEMETRY_CSV_HEADER: &str =
     "fuzzer_name,target,seed_id,elapsed_sec,total_edges,total_execs,unique_crashes";
 const TELEMETRY_FUZZER_NAME: &str = "neurofuzz";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliEngineMode {
+    /// Automatically uses forkserver for sanitizer builds and in-process mode otherwise.
+    Auto,
+    /// Isolated persistent Linux forkserver worker (safe for ASan/UBSan and heap corruption).
+    Forkserver,
+    /// Fast in-process sigsetjmp/siglongjmp runner (non-sanitizer builds).
+    Inproc,
+}
+
+impl CliEngineMode {
+    fn resolve(self) -> EngineMode {
+        match self {
+            Self::Auto => {
+                if ffi::has_sanitizer() {
+                    EngineMode::Forkserver
+                } else {
+                    EngineMode::Inproc
+                }
+            }
+            Self::Forkserver => EngineMode::Forkserver,
+            Self::Inproc => EngineMode::Inproc,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -88,6 +114,10 @@ enum Commands {
         /// Maximum number of unique `(input, bitmap)` pairs to write during warm-up.
         #[arg(long, default_value_t = DEFAULT_MAX_WARMUP_PAIRS)]
         max_pairs: usize,
+
+        /// Execution isolation mode (`auto` picks `forkserver` for ASan/UBSan builds).
+        #[arg(long, value_enum, default_value_t = CliEngineMode::Auto)]
+        mode: CliEngineMode,
     },
 
     /// Run neural-guided fuzzing combining Brain 1 ONNX saliency with the UCB1 Bandit scheduler.
@@ -131,6 +161,10 @@ enum Commands {
         /// Optional latency benchmark mode: run N ONNX top-32 saliency calls on starter seeds and exit.
         #[arg(long)]
         bench_saliency: Option<usize>,
+
+        /// Execution isolation mode (`auto` picks `forkserver` for ASan/UBSan builds).
+        #[arg(long, value_enum, default_value_t = CliEngineMode::Auto)]
+        mode: CliEngineMode,
     },
 
     /// Read deduplicated `*.json` crash metadata files and print a summary table.
@@ -156,6 +190,7 @@ struct FuzzConfig {
     telemetry_csv: Option<PathBuf>,
     target_name: String,
     bench_saliency: Option<usize>,
+    mode: CliEngineMode,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -217,6 +252,7 @@ fn main() -> ExitCode {
             crashes,
             timeout_ms,
             max_pairs,
+            mode,
         } => {
             let crashes_dir = crashes.unwrap_or_else(|| out.join("crashes"));
             run_warmup(
@@ -227,6 +263,7 @@ fn main() -> ExitCode {
                 seed,
                 timeout_ms,
                 max_pairs,
+                mode,
             )
         }
         Commands::Fuzz {
@@ -240,6 +277,7 @@ fn main() -> ExitCode {
             telemetry_csv,
             target_name,
             bench_saliency,
+            mode,
         } => run_fuzz(&FuzzConfig {
             seeds_dir: seeds,
             model_path: model,
@@ -251,6 +289,7 @@ fn main() -> ExitCode {
             telemetry_csv,
             target_name,
             bench_saliency,
+            mode,
         }),
         Commands::Triage { crashes } => run_triage(&crashes),
         Commands::Update => {
@@ -299,6 +338,7 @@ fn binarized_bitmap_signature(bitmap: &[u8; BITMAP_SIZE]) -> u64 {
 }
 
 /// Runs the persistent-mode baseline Havoc fuzzing loop and writes unique `(input, bitmap)` pairs.
+#[allow(clippy::too_many_arguments)]
 fn run_warmup(
     seeds_dir: &Path,
     out_dir: &Path,
@@ -307,6 +347,7 @@ fn run_warmup(
     seed: u64,
     timeout_ms: u32,
     max_pairs: usize,
+    mode: CliEngineMode,
 ) -> io::Result<()> {
     if !minutes.is_finite() || minutes <= 0.0 {
         return Err(io::Error::new(
@@ -318,12 +359,9 @@ fn run_warmup(
     fs::create_dir_all(out_dir)?;
 
     let mut corpus = Corpus::load_seeds(seeds_dir)?;
-    let init_rc = ffi::init_engine(timeout_ms);
-    if init_rc != 0 {
-        return Err(io::Error::other(format!(
-            "nf_engine_init({timeout_ms}) failed with status {init_rc}"
-        )));
-    }
+    let resolved_mode = mode.resolve();
+    let _engine_session =
+        EngineSession::init(timeout_ms, resolved_mode).map_err(io::Error::other)?;
 
     // Install Ctrl+C flag so partial warm-up runs exit cleanly after completing the current write.
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -358,11 +396,13 @@ fn run_warmup(
         total_edges += u64::from(res.new_edge_count);
 
         if res.crashed != 0 {
-            let _ = triager.record_crash_with_signal(
+            let crash_log = ffi::last_crash_log();
+            let _ = triager.record_crash_with_details(
                 crashes_dir,
                 res.crash_hash,
                 i32::from(res.crash_signal),
                 initial_input,
+                crash_log.as_deref(),
             )?;
         }
 
@@ -395,11 +435,13 @@ fn run_warmup(
         total_execs += 1;
 
         if res.crashed != 0 {
-            let _ = triager.record_crash_with_signal(
+            let crash_log = ffi::last_crash_log();
+            let _ = triager.record_crash_with_details(
                 crashes_dir,
                 res.crash_hash,
                 i32::from(res.crash_signal),
                 &candidate,
+                crash_log.as_deref(),
             )?;
         }
 
@@ -501,9 +543,9 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
     }
 
     let mut corpus = Corpus::load_seeds(&cfg.seeds_dir)?;
-    let onnx = OnnxSaliencyHandle::load(&cfg.model_path).map_err(io::Error::other)?;
 
     if let Some(bench_iters) = cfg.bench_saliency {
+        let onnx = OnnxSaliencyHandle::load(&cfg.model_path).map_err(io::Error::other)?;
         return run_saliency_benchmark(&onnx, corpus.seeds(), bench_iters);
     }
 
@@ -517,18 +559,24 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         ));
     }
 
+    if !cfg.model_path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("ONNX model not found at `{}`", cfg.model_path.display()),
+        ));
+    }
+
     let mut telemetry = match cfg.telemetry_csv.as_deref() {
         Some(path) => Some(TelemetryCsvWriter::create(path)?),
         None => None,
     };
 
-    let init_rc = ffi::init_engine(cfg.timeout_ms);
-    if init_rc != 0 {
-        return Err(io::Error::other(format!(
-            "nf_engine_init({}) failed with status {init_rc}",
-            cfg.timeout_ms
-        )));
-    }
+    // Spawn the forkserver while strictly single-threaded (before ONNX Runtime & Ctrl+C thread).
+    let resolved_mode = cfg.mode.resolve();
+    let _engine_session =
+        EngineSession::init(cfg.timeout_ms, resolved_mode).map_err(io::Error::other)?;
+
+    let onnx = OnnxSaliencyHandle::load(&cfg.model_path).map_err(io::Error::other)?;
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let handler_flag = Arc::clone(&stop_flag);
@@ -563,11 +611,13 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         total_execs += 1;
         total_edges += u64::from(res.new_edge_count);
         if res.crashed != 0 {
-            let _ = triager.record_crash_with_signal(
+            let crash_log = ffi::last_crash_log();
+            let _ = triager.record_crash_with_details(
                 &cfg.crashes_dir,
                 res.crash_hash,
                 i32::from(res.crash_signal),
                 initial_input,
+                crash_log.as_deref(),
             )?;
         }
     }
@@ -605,11 +655,13 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
                     batch_cycles = batch_cycles.saturating_add(res.exec_cycles);
 
                     if res.crashed != 0 {
-                        let _ = triager.record_crash_with_signal(
+                        let crash_log = ffi::last_crash_log();
+                        let _ = triager.record_crash_with_details(
                             &cfg.crashes_dir,
                             res.crash_hash,
                             i32::from(res.crash_signal),
                             &candidate,
+                            crash_log.as_deref(),
                         )?;
                     }
                     if res.new_edge_found != 0 {
@@ -656,11 +708,13 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
                     batch_cycles = batch_cycles.saturating_add(res.exec_cycles);
 
                     if res.crashed != 0 {
-                        let _ = triager.record_crash_with_signal(
+                        let crash_log = ffi::last_crash_log();
+                        let _ = triager.record_crash_with_details(
                             &cfg.crashes_dir,
                             res.crash_hash,
                             i32::from(res.crash_signal),
                             &candidate,
+                            crash_log.as_deref(),
                         )?;
                     }
                     if res.new_edge_found != 0 {
@@ -861,6 +915,9 @@ fn run_triage(crashes_dir: &Path) -> io::Result<()> {
             "{:<18} {:<8} {:<10} {:<22} {}",
             rec.hash, rec.signal, rec.input_len, rec.timestamp_utc, rec.input_sha256
         );
+        if let Some(summary) = rec.sanitizer_summary.as_deref() {
+            println!("  -> {summary}");
+        }
     }
     println!("Total unique crashes: {}", records.len());
     Ok(())
@@ -1032,6 +1089,7 @@ mod tests {
             telemetry_csv: None,
             target_name: "cjson".to_string(),
             bench_saliency: None,
+            mode: CliEngineMode::Auto,
         })
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
