@@ -48,3 +48,14 @@ Paired **5 seeds × 1.0 minute** on vendored `cJSON` (interleaved per seed to co
 | **F7** | High | `rust_core/src/mutator.rs` | Only 4 single-byte interesting values; no 16/32-bit boundary ints, block ops, or token dictionary. | Add multi-byte boundary ints, block ops, and `--dict <file>` AFL/libFuzzer dictionary support. |
 | **F8** | Medium | `rust_core/src/corpus.rs`, `main.rs` | Uniform random seed scheduling; no crash replay or input minimizer. | Energy-weighted seed scheduling + `neurofuzz repro` and `neurofuzz minimize` (ddmin). |
 | **F9** | Medium | `rust_core/src/main.rs` (`1,053` LOC) | Monolithic CLI file; heavy manual toolchain setup for new users. | Modularize Rust CLI modules + add reproducible multi-stage `Dockerfile`. |
+
+---
+
+## 4. Brain 2 (Strategist) Fine-Tune Path — Milestone 2D
+
+| ID | Scope | Planned Files | v2.0.0 Deliverable |
+| :--- | :--- | :--- | :--- |
+| **F10-A** | Dataset synthesis | `py_ml/src/strategist_dataset.py` | Build QLoRA JSONL pairs from coverage-expanding seeds, harness/format context, and minimized crash patterns. |
+| **F10-B** | QLoRA training & GGUF export | `py_ml/src/train_strategist.py`, `modal_jobs/train_strategist.py` | Fine-tune Apache-2.0 `Qwen2.5-Coder-1.5B/3B-Instruct` via 4-bit QLoRA on Modal GPU; export versioned LoRA adapter + `Q4_K_M` GGUF with SHA-256 manifest. |
+| **F10-C** | Offline stall-triggered runtime | `rust_core/src/strategist.rs`, `py_ml/src/strategist_infer.py` | Trigger local Strategist only on coverage stalls (`--stall-sec`) to inject structural seeds and dynamic tokens without blocking the native hot loop (0 network syscalls). |
+| **F10-D** | Adapter verification CLI | `rust_core/src/update.rs` | Upgrade `neurofuzz update` to verify SHA-256 manifests and manage local Brain 2 LoRA/GGUF bundles offline by default. |

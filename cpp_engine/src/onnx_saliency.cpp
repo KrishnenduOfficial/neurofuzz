@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <numeric>
 
 namespace neurofuzz {
@@ -109,13 +110,22 @@ int32_t OnnxSaliencyEngine::compute_top32(
             return -1;
         }
 
+        // Restrict saliency selection strictly to real in-bounds seed bytes when input_len > 0
+        // so zero-padded tail positions never crowd out valid mutation offsets.
+        const size_t active_len = (copy_len > 0) ? copy_len : kInputLen;
+        const size_t sort_k = std::min(kTopK, active_len);
+
         std::array<uint16_t, kInputLen> indices{};
-        std::iota(indices.begin(), indices.end(), static_cast<uint16_t>(0));
+        std::iota(
+            indices.begin(),
+            indices.begin() + static_cast<std::ptrdiff_t>(active_len),
+            static_cast<uint16_t>(0)
+        );
 
         std::partial_sort(
             indices.begin(),
-            indices.begin() + kTopK,
-            indices.end(),
+            indices.begin() + static_cast<std::ptrdiff_t>(sort_k),
+            indices.begin() + static_cast<std::ptrdiff_t>(active_len),
             [grads](uint16_t a, uint16_t b) {
                 const float ga = safe_abs(grads[a]);
                 const float gb = safe_abs(grads[b]);
@@ -127,7 +137,7 @@ int32_t OnnxSaliencyEngine::compute_top32(
         );
 
         for (size_t i = 0; i < kTopK; ++i) {
-            const uint16_t offset = indices[i];
+            const uint16_t offset = indices[i % sort_k];
             out_directives[i].byte_offset = offset;
             out_directives[i].direction = (grads[offset] >= 0.0f) ? int8_t{1} : int8_t{-1};
             out_directives[i].reserved = 0;

@@ -5,6 +5,7 @@
 #include "neurofuzz_ffi.h"
 
 #include <algorithm>
+#include <array>
 #include <csetjmp>
 #include <csignal>
 #include <cstdint>
@@ -21,6 +22,38 @@ int nf_target_fuzz_one(const uint8_t* data, size_t len);
 namespace {
 
 constexpr size_t kMaxInputBytes = 65536;
+constexpr size_t kBitmapSize = 65536;
+
+constexpr std::array<uint8_t, 256> make_count_class_lookup() {
+    std::array<uint8_t, 256> lut{};
+    lut[0] = 0;
+    lut[1] = 1;
+    lut[2] = 2;
+    lut[3] = 4;
+    for (size_t i = 4; i <= 7; ++i) lut[i] = 8;
+    for (size_t i = 8; i <= 15; ++i) lut[i] = 16;
+    for (size_t i = 16; i <= 31; ++i) lut[i] = 32;
+    for (size_t i = 32; i <= 127; ++i) lut[i] = 64;
+    for (size_t i = 128; i <= 255; ++i) lut[i] = 128;
+    return lut;
+}
+
+constexpr std::array<uint8_t, 256> kCountClassLookup = make_count_class_lookup();
+
+// Converts saturating hit counts in g_current_bitmap into 8-bit AFL bucket bitmasks,
+// skipping zero 64-bit words in a single check.
+inline void classify_current_bitmap() noexcept {
+    for (size_t i = 0; i < kBitmapSize; i += sizeof(uint64_t)) {
+        uint64_t word = 0;
+        std::memcpy(&word, g_current_bitmap + i, sizeof(word));
+        if (word == 0) {
+            continue;
+        }
+        for (size_t b = 0; b < sizeof(uint64_t); ++b) {
+            g_current_bitmap[i + b] = kCountClassLookup[g_current_bitmap[i + b]];
+        }
+    }
+}
 
 sigjmp_buf g_jmp_buf;
 volatile sig_atomic_t g_in_target = 0;
@@ -148,6 +181,7 @@ NfExecResult nf_engine_run_one(const uint8_t* data, size_t len) {
     const uint64_t end_cycles = nf_read_rdtscp();
     res.exec_cycles = (end_cycles >= start_cycles) ? (end_cycles - start_cycles) : 0;
 
+    classify_current_bitmap();
     const uint32_t new_edges = nf_bitmap_diff_avx2(g_global_bitmap, g_current_bitmap);
     res.new_edge_count = new_edges;
     res.new_edge_found = (new_edges > 0) ? 1 : 0;

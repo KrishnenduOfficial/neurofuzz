@@ -338,9 +338,36 @@ mod tests {
             .top32_saliency(sample)
             .expect("top32_saliency should succeed");
         for d in &directives {
-            assert!(d.byte_offset < 1024);
+            assert!(
+                (d.byte_offset as usize) < sample.len(),
+                "directive offset {} exceeded sample len {}",
+                d.byte_offset,
+                sample.len()
+            );
             assert!(d.direction == 1 || d.direction == -1);
             assert_eq!(d.reserved, 0);
         }
+    }
+
+    #[test]
+    fn test_bitmap_diff_hit_bucket_transition() {
+        let mut global_map = [0u8; BITMAP_SIZE];
+        let mut current_map = [0u8; BITMAP_SIZE];
+
+        // First hit in bucket 0x01 (count = 1)
+        current_map[42] = 0x01;
+        assert_eq!(bitmap_diff_avx2(&mut global_map, &current_map), 1);
+        assert_eq!(global_map[42], 0x01);
+
+        // Repeat same bucket -> 0 new transitions
+        assert_eq!(bitmap_diff_avx2(&mut global_map, &current_map), 0);
+
+        // Same edge now hits deeper loop bucket 0x08 (count 4..7) -> 1 new transition!
+        current_map[42] = 0x08;
+        assert_eq!(bitmap_diff_avx2(&mut global_map, &current_map), 1);
+        assert_eq!(global_map[42], 0x09);
+
+        // Repeat bucket 0x08 -> 0 new transitions
+        assert_eq!(bitmap_diff_avx2(&mut global_map, &current_map), 0);
     }
 }

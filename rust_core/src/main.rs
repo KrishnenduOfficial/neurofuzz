@@ -550,6 +550,8 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
     let mut total_edges: u64 = 0;
     let mut total_saliency_ms: f64 = 0.0;
     let mut saliency_calls: u64 = 0;
+    let mut saliency_cache_hits: u64 = 0;
+    let havoc_only = std::env::var("NEUROFUZZ_HAVOC_ONLY").as_deref() == Ok("1");
 
     // 1. Prime coverage with all starter seeds before bandit-scheduled mutation begins.
     let initial_seeds = corpus.seeds().to_vec();
@@ -570,9 +572,13 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         }
     }
 
-    // 2. Main UCB1 Bandit loop scheduling batches of 32 Havoc vs. NeuralSaliency mutations.
+    // 2. Main cost-aware UCB1 Bandit loop scheduling batches of 32 Havoc vs. NeuralSaliency mutations.
     while !stop_flag.load(Ordering::Relaxed) && start.elapsed() < duration {
-        let arm = bandit.select_arm();
+        let arm = if havoc_only {
+            Arm::Havoc
+        } else {
+            bandit.select_arm()
+        };
         let mut batch_new_edges: u32 = 0;
         let mut batch_cycles: u64 = 0;
 
@@ -580,7 +586,7 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
             Arm::Havoc => {
                 for _ in 0..BANDIT_BATCH_SIZE {
                     let corpus_len = corpus.len();
-                    let base_idx = selector_rng.random_range(0..corpus_len);
+                    let base_idx = corpus.select_energy_weighted(&mut selector_rng);
                     let donor_idx = selector_rng.random_range(0..corpus_len);
 
                     let base_seed = corpus
@@ -593,6 +599,7 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
                     };
 
                     let candidate = mutator.mutate(base_seed, splice_donor);
+                    corpus.record_fuzzed(base_idx);
                     let res = ffi::run_one(&candidate);
                     total_execs += 1;
                     batch_cycles = batch_cycles.saturating_add(res.exec_cycles);
@@ -609,22 +616,38 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
                         batch_new_edges = batch_new_edges.saturating_add(res.new_edge_count);
                         total_edges += u64::from(res.new_edge_count);
                         if corpus.len() < cfg.max_corpus {
-                            let _ = corpus.add_seed(candidate);
+                            let _ = corpus.add_seed_with_meta(
+                                candidate,
+                                res.exec_cycles,
+                                res.new_edge_count,
+                            );
                         }
                     }
                 }
             }
             Arm::NeuralSaliency => {
-                let base_idx = selector_rng.random_range(0..corpus.len());
+                let base_idx = corpus.select_energy_weighted(&mut selector_rng);
                 let base_seed = corpus
                     .get(base_idx)
                     .expect("corpus is guaranteed non-empty after load_seeds")
                     .to_vec();
+                corpus.record_fuzzed(base_idx);
 
-                let infer_start = Instant::now();
-                let directives = onnx.top32_saliency(&base_seed).map_err(io::Error::other)?;
-                total_saliency_ms += infer_start.elapsed().as_secs_f64() * 1000.0;
-                saliency_calls += 1;
+                let directives = if let Some(&cached) = corpus.cached_saliency(base_idx) {
+                    saliency_cache_hits += 1;
+                    cached
+                } else {
+                    let infer_cycle_start = ffi::read_rdtscp();
+                    let infer_start = Instant::now();
+                    let computed = onnx.top32_saliency(&base_seed).map_err(io::Error::other)?;
+                    total_saliency_ms += infer_start.elapsed().as_secs_f64() * 1000.0;
+                    let infer_cycle_end = ffi::read_rdtscp();
+                    batch_cycles = batch_cycles
+                        .saturating_add(infer_cycle_end.saturating_sub(infer_cycle_start));
+                    saliency_calls += 1;
+                    corpus.set_cached_saliency(base_idx, computed);
+                    computed
+                };
 
                 for _ in 0..BANDIT_BATCH_SIZE {
                     let candidate = mutator.mutate_with_saliency(&base_seed, &directives);
@@ -644,7 +667,11 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
                         batch_new_edges = batch_new_edges.saturating_add(res.new_edge_count);
                         total_edges += u64::from(res.new_edge_count);
                         if corpus.len() < cfg.max_corpus {
-                            let _ = corpus.add_seed(candidate);
+                            let _ = corpus.add_seed_with_meta(
+                                candidate,
+                                res.exec_cycles,
+                                res.new_edge_count,
+                            );
                         }
                     }
                 }
@@ -718,7 +745,7 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         );
     } else {
         println!(
-            "fuzz complete: total_execs={total_execs} corpus_seeds={} corpus_bytes={} unique_crashes={}",
+            "fuzz complete: total_execs={total_execs} corpus_seeds={} corpus_bytes={} unique_crashes={} saliency_calls={saliency_calls} saliency_cache_hits={saliency_cache_hits}",
             corpus.len(),
             corpus.total_bytes(),
             triager.unique_count()
