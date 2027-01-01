@@ -4,7 +4,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::ffi::BITMAP_SIZE;
+use crate::ffi::{NfSaliencyDirective, BITMAP_SIZE, TOP_K_SALIENCY};
+use rand::rngs::StdRng;
+use rand::RngExt;
 
 pub const MAX_SEED_BYTES: usize = 10_240;
 pub const DEFAULT_MAX_RAM_BYTES: usize = 64 * 1024 * 1024;
@@ -12,6 +14,10 @@ pub const DEFAULT_MAX_RAM_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct Corpus {
     seeds: Vec<Vec<u8>>,
+    saliency_cache: Vec<Option<[NfSaliencyDirective; TOP_K_SALIENCY]>>,
+    exec_cycles: Vec<u64>,
+    discovery_edges: Vec<u32>,
+    fuzz_count: Vec<u64>,
     total_bytes: usize,
     max_ram_bytes: usize,
 }
@@ -20,6 +26,10 @@ impl Corpus {
     pub fn with_max_ram_bytes(max_ram_bytes: usize) -> Self {
         Self {
             seeds: Vec::new(),
+            saliency_cache: Vec::new(),
+            exec_cycles: Vec::new(),
+            discovery_edges: Vec::new(),
+            fuzz_count: Vec::new(),
             total_bytes: 0,
             max_ram_bytes,
         }
@@ -71,7 +81,16 @@ impl Corpus {
         Ok(corpus)
     }
 
-    pub fn add_seed(&mut self, mut data: Vec<u8>) -> bool {
+    pub fn add_seed(&mut self, data: Vec<u8>) -> bool {
+        self.add_seed_with_meta(data, 10_000, 1)
+    }
+
+    pub fn add_seed_with_meta(
+        &mut self,
+        mut data: Vec<u8>,
+        exec_cycles: u64,
+        discovery_edges: u32,
+    ) -> bool {
         if data.is_empty() {
             return false;
         }
@@ -83,7 +102,70 @@ impl Corpus {
         }
         self.total_bytes += data.len();
         self.seeds.push(data);
+        self.saliency_cache.push(None);
+        self.exec_cycles.push(exec_cycles.max(1));
+        self.discovery_edges.push(discovery_edges.max(1));
+        self.fuzz_count.push(0);
         true
+    }
+
+    pub fn cached_saliency(&self, idx: usize) -> Option<&[NfSaliencyDirective; TOP_K_SALIENCY]> {
+        self.saliency_cache.get(idx).and_then(|opt| opt.as_ref())
+    }
+
+    pub fn set_cached_saliency(
+        &mut self,
+        idx: usize,
+        directives: [NfSaliencyDirective; TOP_K_SALIENCY],
+    ) {
+        if let Some(slot) = self.saliency_cache.get_mut(idx) {
+            *slot = Some(directives);
+        }
+    }
+
+    pub fn record_fuzzed(&mut self, idx: usize) {
+        if let Some(cnt) = self.fuzz_count.get_mut(idx) {
+            *cnt = cnt.saturating_add(1);
+        }
+    }
+
+    fn seed_energy(&self, idx: usize) -> f64 {
+        let len = self.seeds[idx].len().max(16) as f64;
+        let cycles = self.exec_cycles[idx].max(1_000) as f64;
+        let edges = f64::from(self.discovery_edges[idx].max(1));
+        let fuzzed = self.fuzz_count[idx] as f64;
+
+        let edge_bonus = 1.0 + edges.ln_1p();
+        let size_factor = 1.0 / len.ln();
+        let speed_factor = 1.0 / (1.0 + cycles / 200_000.0);
+        let freshness = 1.0 / (1.0 + fuzzed.sqrt());
+        edge_bonus * size_factor * speed_factor * freshness
+    }
+
+    /// O(1) 4-way energy tournament selection favoring compact, fast, newly discovered seeds,
+    /// with 15% uniform exploration so older seeds never starve.
+    pub fn select_energy_weighted(&self, rng: &mut StdRng) -> usize {
+        let n = self.seeds.len();
+        debug_assert!(n > 0);
+        if n <= 1 {
+            return 0;
+        }
+        if rng.random_range(0u8..20u8) < 3 {
+            return rng.random_range(0..n);
+        }
+
+        let mut best_idx = rng.random_range(0..n);
+        let mut best_score = self.seed_energy(best_idx);
+        let k = n.min(4);
+        for _ in 1..k {
+            let cand = rng.random_range(0..n);
+            let score = self.seed_energy(cand);
+            if score > best_score {
+                best_score = score;
+                best_idx = cand;
+            }
+        }
+        best_idx
     }
 
     pub fn len(&self) -> usize {
@@ -186,5 +268,50 @@ mod tests {
         assert_eq!(saved_bitmap[65_535], 42);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_saliency_cache_roundtrip() {
+        let mut corpus = Corpus::with_max_ram_bytes(DEFAULT_MAX_RAM_BYTES);
+        assert!(corpus.add_seed(br#"{"a":1}"#.to_vec()));
+        assert!(corpus.cached_saliency(0).is_none());
+
+        let mut dirs = [NfSaliencyDirective::default(); TOP_K_SALIENCY];
+        dirs[0] = NfSaliencyDirective {
+            byte_offset: 2,
+            direction: 1,
+            reserved: 0,
+        };
+        corpus.set_cached_saliency(0, dirs);
+
+        let got = corpus
+            .cached_saliency(0)
+            .expect("cached saliency must exist");
+        assert_eq!(got[0].byte_offset, 2);
+        assert_eq!(got[0].direction, 1);
+    }
+
+    #[test]
+    fn test_energy_weighted_prefers_fast_fresh_compact_seed() {
+        use rand::SeedableRng;
+
+        let mut corpus = Corpus::with_max_ram_bytes(DEFAULT_MAX_RAM_BYTES);
+        assert!(corpus.add_seed_with_meta(vec![b'A'; 4096], 5_000_000, 1));
+        for _ in 0..500 {
+            corpus.record_fuzzed(0);
+        }
+        assert!(corpus.add_seed_with_meta(br#"{"x":1}"#.to_vec(), 5_000, 8));
+
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut fresh_picks = 0usize;
+        for _ in 0..200 {
+            if corpus.select_energy_weighted(&mut rng) == 1 {
+                fresh_picks += 1;
+            }
+        }
+        assert!(
+            fresh_picks > 140,
+            "expected fast/fresh compact seed to dominate selection, got {fresh_picks}/200"
+        );
     }
 }

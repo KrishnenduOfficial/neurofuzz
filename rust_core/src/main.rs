@@ -5,8 +5,11 @@
 
 mod bandit;
 mod corpus;
+mod dict;
 mod ffi;
+mod minimize;
 mod mutator;
+mod strategist;
 mod triage;
 mod update;
 
@@ -19,18 +22,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
 use crate::bandit::{Arm, Ucb1Bandit};
 use crate::corpus::Corpus;
-use crate::ffi::{OnnxSaliencyHandle, BITMAP_SIZE};
+use crate::dict::TokenDictionary;
+use crate::ffi::{EngineMode, EngineSession, OnnxSaliencyHandle, BITMAP_SIZE};
 use crate::mutator::HavocMutator;
+use crate::strategist::StrategistBridge;
 use crate::triage::{CrashRecord, CrashTriager};
 
 /// Default per-execution timeout guard in milliseconds (`P2-T4` spec).
 const DEFAULT_TIMEOUT_MS: u32 = 100;
+/// Default timeout for single-input replay & minimization (allows cold sanitizer symbolization).
+const DEFAULT_REPRO_TIMEOUT_MS: u32 = 1_000;
 /// Default upper bound on saved warm-up pairs to keep local disk usage bounded on 8GB laptops.
 const DEFAULT_MAX_WARMUP_PAIRS: usize = 15_000;
 /// Default cap on in-memory corpus entries during long `neurofuzz fuzz` runs (`P4-T4` spec).
@@ -45,6 +52,32 @@ const STATS_INTERVAL: Duration = Duration::from_secs(5);
 const TELEMETRY_CSV_HEADER: &str =
     "fuzzer_name,target,seed_id,elapsed_sec,total_edges,total_execs,unique_crashes";
 const TELEMETRY_FUZZER_NAME: &str = "neurofuzz";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliEngineMode {
+    /// Automatically uses forkserver for sanitizer builds and in-process mode otherwise.
+    Auto,
+    /// Isolated persistent Linux forkserver worker (safe for ASan/UBSan and heap corruption).
+    Forkserver,
+    /// Fast in-process sigsetjmp/siglongjmp runner (non-sanitizer builds).
+    Inproc,
+}
+
+impl CliEngineMode {
+    fn resolve(self) -> EngineMode {
+        match self {
+            Self::Auto => {
+                if ffi::has_sanitizer() {
+                    EngineMode::Forkserver
+                } else {
+                    EngineMode::Inproc
+                }
+            }
+            Self::Forkserver => EngineMode::Forkserver,
+            Self::Inproc => EngineMode::Inproc,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -88,6 +121,14 @@ enum Commands {
         /// Maximum number of unique `(input, bitmap)` pairs to write during warm-up.
         #[arg(long, default_value_t = DEFAULT_MAX_WARMUP_PAIRS)]
         max_pairs: usize,
+
+        /// Execution isolation mode (`auto` picks `forkserver` for ASan/UBSan builds).
+        #[arg(long, value_enum, default_value_t = CliEngineMode::Auto)]
+        mode: CliEngineMode,
+
+        /// Optional AFL/libFuzzer-format token dictionary file for structured mutations.
+        #[arg(long)]
+        dict: Option<PathBuf>,
     },
 
     /// Run neural-guided fuzzing combining Brain 1 ONNX saliency with the UCB1 Bandit scheduler.
@@ -131,6 +172,26 @@ enum Commands {
         /// Optional latency benchmark mode: run N ONNX top-32 saliency calls on starter seeds and exit.
         #[arg(long)]
         bench_saliency: Option<usize>,
+
+        /// Execution isolation mode (`auto` picks `forkserver` for ASan/UBSan builds).
+        #[arg(long, value_enum, default_value_t = CliEngineMode::Auto)]
+        mode: CliEngineMode,
+
+        /// Optional AFL/libFuzzer-format token dictionary file for structured mutations.
+        #[arg(long)]
+        dict: Option<PathBuf>,
+
+        /// Optional directory polled on coverage stalls for Brain 2 Strategist seeds/tokens.
+        #[arg(long)]
+        strategist_dir: Option<PathBuf>,
+
+        /// Optional offline local Brain 2 Strategist command (`{context}` and `{out}` placeholders).
+        #[arg(long)]
+        strategist_cmd: Option<String>,
+
+        /// Seconds without new coverage before triggering Brain 2 Strategist.
+        #[arg(long, default_value_t = 60)]
+        stall_sec: u64,
     },
 
     /// Read deduplicated `*.json` crash metadata files and print a summary table.
@@ -140,8 +201,62 @@ enum Commands {
         crashes: PathBuf,
     },
 
-    /// Offline-safe update command stub reserved for v2.0 versioned Brain 2 LoRA adapters.
-    Update,
+    /// Offline-first Brain 2 (Strategist) adapter manifest verification and management.
+    Update {
+        /// Verify SHA-256 checksums of a local Brain 2 `manifest.json` bundle.
+        #[arg(long)]
+        verify_manifest: Option<PathBuf>,
+
+        /// List and verify all Brain 2 adapter manifests under a directory.
+        #[arg(long)]
+        list_adapters: Option<PathBuf>,
+    },
+
+    /// Replay a single input file against the target and report crash/sanitizer details.
+    Repro {
+        /// Path to the input file to replay.
+        #[arg(long)]
+        input: PathBuf,
+
+        /// Per-input execution timeout guard in milliseconds.
+        #[arg(long, default_value_t = DEFAULT_REPRO_TIMEOUT_MS)]
+        timeout_ms: u32,
+
+        /// Execution isolation mode (`auto` picks `forkserver` for ASan/UBSan builds).
+        #[arg(long, value_enum, default_value_t = CliEngineMode::Auto)]
+        mode: CliEngineMode,
+
+        /// Return a non-zero exit code if the input does not reproduce a crash.
+        #[arg(long, default_value_t = false)]
+        expect_crash: bool,
+    },
+
+    /// Shrink a crashing input into a minimal PoC using delta-debugging (`ddmin`).
+    Minimize {
+        /// Path to the crashing input file to minimize.
+        #[arg(long)]
+        input: PathBuf,
+
+        /// Destination path for the minimized crashing PoC.
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Per-input execution timeout guard in milliseconds.
+        #[arg(long, default_value_t = DEFAULT_REPRO_TIMEOUT_MS)]
+        timeout_ms: u32,
+
+        /// Execution isolation mode (`auto` picks `forkserver` for ASan/UBSan builds).
+        #[arg(long, value_enum, default_value_t = CliEngineMode::Auto)]
+        mode: CliEngineMode,
+
+        /// Require minimized candidates to preserve the exact 64-bit crash hash (not just signal).
+        #[arg(long, default_value_t = false)]
+        same_hash: bool,
+
+        /// Maximum target executions allowed during minimization.
+        #[arg(long, default_value_t = 4_000)]
+        max_iters: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -156,6 +271,11 @@ struct FuzzConfig {
     telemetry_csv: Option<PathBuf>,
     target_name: String,
     bench_saliency: Option<usize>,
+    mode: CliEngineMode,
+    dict_path: Option<PathBuf>,
+    strategist_dir: Option<PathBuf>,
+    strategist_cmd: Option<String>,
+    stall_sec: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -217,6 +337,8 @@ fn main() -> ExitCode {
             crashes,
             timeout_ms,
             max_pairs,
+            mode,
+            dict,
         } => {
             let crashes_dir = crashes.unwrap_or_else(|| out.join("crashes"));
             run_warmup(
@@ -227,6 +349,8 @@ fn main() -> ExitCode {
                 seed,
                 timeout_ms,
                 max_pairs,
+                mode,
+                dict.as_deref(),
             )
         }
         Commands::Fuzz {
@@ -240,6 +364,11 @@ fn main() -> ExitCode {
             telemetry_csv,
             target_name,
             bench_saliency,
+            mode,
+            dict,
+            strategist_dir,
+            strategist_cmd,
+            stall_sec,
         } => run_fuzz(&FuzzConfig {
             seeds_dir: seeds,
             model_path: model,
@@ -251,16 +380,51 @@ fn main() -> ExitCode {
             telemetry_csv,
             target_name,
             bench_saliency,
+            mode,
+            dict_path: dict,
+            strategist_dir,
+            strategist_cmd,
+            stall_sec,
         }),
         Commands::Triage { crashes } => run_triage(&crashes),
-        Commands::Update => {
-            let code = update::run_update();
-            if code == 0 {
-                Ok(())
+        Commands::Update {
+            verify_manifest,
+            list_adapters,
+        } => {
+            if let Some(mpath) = verify_manifest {
+                update::verify_manifest(&mpath).map(|_| ())
+            } else if let Some(dir) = list_adapters {
+                update::list_adapters(&dir).map(|_| ())
             } else {
-                Err(io::Error::other(format!("update exited with code {code}")))
+                let code = update::run_update();
+                if code == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(format!("update exited with code {code}")))
+                }
             }
         }
+        Commands::Repro {
+            input,
+            timeout_ms,
+            mode,
+            expect_crash,
+        } => minimize::run_repro(&input, timeout_ms, mode.resolve(), expect_crash),
+        Commands::Minimize {
+            input,
+            out,
+            timeout_ms,
+            mode,
+            same_hash,
+            max_iters,
+        } => minimize::run_minimize(
+            &input,
+            &out,
+            timeout_ms,
+            mode.resolve(),
+            same_hash,
+            max_iters,
+        ),
     };
 
     match result {
@@ -299,6 +463,7 @@ fn binarized_bitmap_signature(bitmap: &[u8; BITMAP_SIZE]) -> u64 {
 }
 
 /// Runs the persistent-mode baseline Havoc fuzzing loop and writes unique `(input, bitmap)` pairs.
+#[allow(clippy::too_many_arguments)]
 fn run_warmup(
     seeds_dir: &Path,
     out_dir: &Path,
@@ -307,6 +472,8 @@ fn run_warmup(
     seed: u64,
     timeout_ms: u32,
     max_pairs: usize,
+    mode: CliEngineMode,
+    dict_path: Option<&Path>,
 ) -> io::Result<()> {
     if !minutes.is_finite() || minutes <= 0.0 {
         return Err(io::Error::new(
@@ -317,13 +484,14 @@ fn run_warmup(
 
     fs::create_dir_all(out_dir)?;
 
+    let dict = match dict_path {
+        Some(path) => Some(TokenDictionary::from_file(path)?),
+        None => None,
+    };
     let mut corpus = Corpus::load_seeds(seeds_dir)?;
-    let init_rc = ffi::init_engine(timeout_ms);
-    if init_rc != 0 {
-        return Err(io::Error::other(format!(
-            "nf_engine_init({timeout_ms}) failed with status {init_rc}"
-        )));
-    }
+    let resolved_mode = mode.resolve();
+    let _engine_session =
+        EngineSession::init(timeout_ms, resolved_mode).map_err(io::Error::other)?;
 
     // Install Ctrl+C flag so partial warm-up runs exit cleanly after completing the current write.
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -358,11 +526,13 @@ fn run_warmup(
         total_edges += u64::from(res.new_edge_count);
 
         if res.crashed != 0 {
-            let _ = triager.record_crash_with_signal(
+            let crash_log = ffi::last_crash_log();
+            let _ = triager.record_crash_with_details(
                 crashes_dir,
                 res.crash_hash,
                 i32::from(res.crash_signal),
                 initial_input,
+                crash_log.as_deref(),
             )?;
         }
 
@@ -390,16 +560,18 @@ fn run_warmup(
             None
         };
 
-        let candidate = mutator.mutate(base_seed, splice_donor);
+        let candidate = mutator.mutate_with_dict(base_seed, splice_donor, dict.as_ref());
         let res = ffi::run_one(&candidate);
         total_execs += 1;
 
         if res.crashed != 0 {
-            let _ = triager.record_crash_with_signal(
+            let crash_log = ffi::last_crash_log();
+            let _ = triager.record_crash_with_details(
                 crashes_dir,
                 res.crash_hash,
                 i32::from(res.crash_signal),
                 &candidate,
+                crash_log.as_deref(),
             )?;
         }
 
@@ -500,10 +672,17 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         ));
     }
 
+    let mut dict = match cfg.dict_path.as_deref() {
+        Some(path) => TokenDictionary::from_file(path)?,
+        None => TokenDictionary::new(),
+    };
+    let mut strategist =
+        StrategistBridge::new(cfg.strategist_dir.clone(), cfg.strategist_cmd.clone());
+    let stall_threshold = Duration::from_secs(cfg.stall_sec.max(1));
     let mut corpus = Corpus::load_seeds(&cfg.seeds_dir)?;
-    let onnx = OnnxSaliencyHandle::load(&cfg.model_path).map_err(io::Error::other)?;
 
     if let Some(bench_iters) = cfg.bench_saliency {
+        let onnx = OnnxSaliencyHandle::load(&cfg.model_path).map_err(io::Error::other)?;
         return run_saliency_benchmark(&onnx, corpus.seeds(), bench_iters);
     }
 
@@ -517,18 +696,24 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         ));
     }
 
+    if !cfg.model_path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("ONNX model not found at `{}`", cfg.model_path.display()),
+        ));
+    }
+
     let mut telemetry = match cfg.telemetry_csv.as_deref() {
         Some(path) => Some(TelemetryCsvWriter::create(path)?),
         None => None,
     };
 
-    let init_rc = ffi::init_engine(cfg.timeout_ms);
-    if init_rc != 0 {
-        return Err(io::Error::other(format!(
-            "nf_engine_init({}) failed with status {init_rc}",
-            cfg.timeout_ms
-        )));
-    }
+    // Spawn the forkserver while strictly single-threaded (before ONNX Runtime & Ctrl+C thread).
+    let resolved_mode = cfg.mode.resolve();
+    let _engine_session =
+        EngineSession::init(cfg.timeout_ms, resolved_mode).map_err(io::Error::other)?;
+
+    let onnx = OnnxSaliencyHandle::load(&cfg.model_path).map_err(io::Error::other)?;
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let handler_flag = Arc::clone(&stop_flag);
@@ -545,11 +730,14 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
     let duration = Duration::from_secs_f64(cfg.minutes * 60.0);
     let start = Instant::now();
     let mut last_report = start;
+    let mut last_edge_time = start;
 
     let mut total_execs: u64 = 0;
     let mut total_edges: u64 = 0;
     let mut total_saliency_ms: f64 = 0.0;
     let mut saliency_calls: u64 = 0;
+    let mut saliency_cache_hits: u64 = 0;
+    let havoc_only = std::env::var("NEUROFUZZ_HAVOC_ONLY").as_deref() == Ok("1");
 
     // 1. Prime coverage with all starter seeds before bandit-scheduled mutation begins.
     let initial_seeds = corpus.seeds().to_vec();
@@ -561,18 +749,24 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         total_execs += 1;
         total_edges += u64::from(res.new_edge_count);
         if res.crashed != 0 {
-            let _ = triager.record_crash_with_signal(
+            let crash_log = ffi::last_crash_log();
+            let _ = triager.record_crash_with_details(
                 &cfg.crashes_dir,
                 res.crash_hash,
                 i32::from(res.crash_signal),
                 initial_input,
+                crash_log.as_deref(),
             )?;
         }
     }
 
-    // 2. Main UCB1 Bandit loop scheduling batches of 32 Havoc vs. NeuralSaliency mutations.
+    // 2. Main cost-aware UCB1 Bandit loop scheduling batches of 32 Havoc vs. NeuralSaliency mutations.
     while !stop_flag.load(Ordering::Relaxed) && start.elapsed() < duration {
-        let arm = bandit.select_arm();
+        let arm = if havoc_only {
+            Arm::Havoc
+        } else {
+            bandit.select_arm()
+        };
         let mut batch_new_edges: u32 = 0;
         let mut batch_cycles: u64 = 0;
 
@@ -580,7 +774,7 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
             Arm::Havoc => {
                 for _ in 0..BANDIT_BATCH_SIZE {
                     let corpus_len = corpus.len();
-                    let base_idx = selector_rng.random_range(0..corpus_len);
+                    let base_idx = corpus.select_energy_weighted(&mut selector_rng);
                     let donor_idx = selector_rng.random_range(0..corpus_len);
 
                     let base_seed = corpus
@@ -592,39 +786,62 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
                         None
                     };
 
-                    let candidate = mutator.mutate(base_seed, splice_donor);
+                    let candidate = mutator.mutate_with_dict(
+                        base_seed,
+                        splice_donor,
+                        if dict.is_empty() { None } else { Some(&dict) },
+                    );
+                    corpus.record_fuzzed(base_idx);
                     let res = ffi::run_one(&candidate);
                     total_execs += 1;
                     batch_cycles = batch_cycles.saturating_add(res.exec_cycles);
 
                     if res.crashed != 0 {
-                        let _ = triager.record_crash_with_signal(
+                        let crash_log = ffi::last_crash_log();
+                        let _ = triager.record_crash_with_details(
                             &cfg.crashes_dir,
                             res.crash_hash,
                             i32::from(res.crash_signal),
                             &candidate,
+                            crash_log.as_deref(),
                         )?;
                     }
                     if res.new_edge_found != 0 {
                         batch_new_edges = batch_new_edges.saturating_add(res.new_edge_count);
                         total_edges += u64::from(res.new_edge_count);
                         if corpus.len() < cfg.max_corpus {
-                            let _ = corpus.add_seed(candidate);
+                            let _ = corpus.add_seed_with_meta(
+                                candidate,
+                                res.exec_cycles,
+                                res.new_edge_count,
+                            );
                         }
                     }
                 }
             }
             Arm::NeuralSaliency => {
-                let base_idx = selector_rng.random_range(0..corpus.len());
+                let base_idx = corpus.select_energy_weighted(&mut selector_rng);
                 let base_seed = corpus
                     .get(base_idx)
                     .expect("corpus is guaranteed non-empty after load_seeds")
                     .to_vec();
+                corpus.record_fuzzed(base_idx);
 
-                let infer_start = Instant::now();
-                let directives = onnx.top32_saliency(&base_seed).map_err(io::Error::other)?;
-                total_saliency_ms += infer_start.elapsed().as_secs_f64() * 1000.0;
-                saliency_calls += 1;
+                let directives = if let Some(&cached) = corpus.cached_saliency(base_idx) {
+                    saliency_cache_hits += 1;
+                    cached
+                } else {
+                    let infer_cycle_start = ffi::read_rdtscp();
+                    let infer_start = Instant::now();
+                    let computed = onnx.top32_saliency(&base_seed).map_err(io::Error::other)?;
+                    total_saliency_ms += infer_start.elapsed().as_secs_f64() * 1000.0;
+                    let infer_cycle_end = ffi::read_rdtscp();
+                    batch_cycles = batch_cycles
+                        .saturating_add(infer_cycle_end.saturating_sub(infer_cycle_start));
+                    saliency_calls += 1;
+                    corpus.set_cached_saliency(base_idx, computed);
+                    computed
+                };
 
                 for _ in 0..BANDIT_BATCH_SIZE {
                     let candidate = mutator.mutate_with_saliency(&base_seed, &directives);
@@ -633,18 +850,24 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
                     batch_cycles = batch_cycles.saturating_add(res.exec_cycles);
 
                     if res.crashed != 0 {
-                        let _ = triager.record_crash_with_signal(
+                        let crash_log = ffi::last_crash_log();
+                        let _ = triager.record_crash_with_details(
                             &cfg.crashes_dir,
                             res.crash_hash,
                             i32::from(res.crash_signal),
                             &candidate,
+                            crash_log.as_deref(),
                         )?;
                     }
                     if res.new_edge_found != 0 {
                         batch_new_edges = batch_new_edges.saturating_add(res.new_edge_count);
                         total_edges += u64::from(res.new_edge_count);
                         if corpus.len() < cfg.max_corpus {
-                            let _ = corpus.add_seed(candidate);
+                            let _ = corpus.add_seed_with_meta(
+                                candidate,
+                                res.exec_cycles,
+                                res.new_edge_count,
+                            );
                         }
                     }
                 }
@@ -652,6 +875,32 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         }
 
         bandit.update(arm, batch_new_edges, batch_cycles);
+        if batch_new_edges > 0 {
+            last_edge_time = Instant::now();
+        } else if strategist.is_enabled() && last_edge_time.elapsed() >= stall_threshold {
+            match strategist.on_stall(
+                &cfg.target_name,
+                total_execs,
+                total_edges,
+                &mut corpus,
+                &mut dict,
+                cfg.max_corpus,
+            ) {
+                Ok(st) if st.seeds_added > 0 || st.tokens_added > 0 => {
+                    println!(
+                        "strategist trigger #{}: injected seeds={} tokens={} (corpus={} dict={})",
+                        strategist.trigger_count(),
+                        st.seeds_added,
+                        st.tokens_added,
+                        corpus.len(),
+                        dict.len()
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => eprintln!("warning: strategist stall hook failed: {err}"),
+            }
+            last_edge_time = Instant::now();
+        }
 
         if last_report.elapsed() >= STATS_INTERVAL {
             let elapsed = start.elapsed();
@@ -718,7 +967,7 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         );
     } else {
         println!(
-            "fuzz complete: total_execs={total_execs} corpus_seeds={} corpus_bytes={} unique_crashes={}",
+            "fuzz complete: total_execs={total_execs} corpus_seeds={} corpus_bytes={} unique_crashes={} saliency_calls={saliency_calls} saliency_cache_hits={saliency_cache_hits}",
             corpus.len(),
             corpus.total_bytes(),
             triager.unique_count()
@@ -834,6 +1083,9 @@ fn run_triage(crashes_dir: &Path) -> io::Result<()> {
             "{:<18} {:<8} {:<10} {:<22} {}",
             rec.hash, rec.signal, rec.input_len, rec.timestamp_utc, rec.input_sha256
         );
+        if let Some(summary) = rec.sanitizer_summary.as_deref() {
+            println!("  -> {summary}");
+        }
     }
     println!("Total unique crashes: {}", records.len());
     Ok(())
@@ -941,7 +1193,7 @@ mod tests {
         assert!(matches!(triage.command, Commands::Triage { .. }));
 
         let update = Cli::try_parse_from(["neurofuzz", "update"]).unwrap();
-        assert!(matches!(update.command, Commands::Update));
+        assert!(matches!(update.command, Commands::Update { .. }));
     }
 
     #[test]
@@ -1005,6 +1257,11 @@ mod tests {
             telemetry_csv: None,
             target_name: "cjson".to_string(),
             bench_saliency: None,
+            mode: CliEngineMode::Auto,
+            dict_path: None,
+            strategist_dir: None,
+            strategist_cmd: None,
+            stall_sec: 60,
         })
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);

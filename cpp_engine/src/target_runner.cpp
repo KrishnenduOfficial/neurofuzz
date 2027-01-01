@@ -15,7 +15,15 @@
 extern "C" {
 extern uint8_t g_current_bitmap[65536];
 extern uint8_t g_global_bitmap[65536];
+extern uint8_t* g_active_bitmap;
+void nf_classify_bitmap(uint8_t* bitmap);
 int nf_target_fuzz_one(const uint8_t* data, size_t len);
+
+int32_t nf_forkserver_init(uint32_t timeout_ms);
+void nf_forkserver_shutdown(void);
+NfExecResult nf_forkserver_run_one(const uint8_t* data, size_t len);
+const uint8_t* nf_forkserver_current_bitmap(void);
+const char* nf_forkserver_last_crash_log(void);
 }
 
 namespace {
@@ -28,6 +36,7 @@ volatile sig_atomic_t g_last_signal = 0;
 volatile uintptr_t g_crash_ip = 0;
 volatile uintptr_t g_crash_addr = 0;
 uint32_t g_timeout_ms = 100;
+int32_t g_active_mode = NF_MODE_INPROC;
 
 uint64_t fnv1a_mix(uint64_t hash, uint64_t value) {
     for (int i = 0; i < 8; ++i) {
@@ -101,18 +110,7 @@ int install_signal_handlers() {
     return 0;
 }
 
-} // namespace
-
-extern "C" {
-
-int32_t nf_engine_init(uint32_t timeout_ms) {
-    g_timeout_ms = timeout_ms;
-    std::memset(g_current_bitmap, 0, sizeof(g_current_bitmap));
-    std::memset(g_global_bitmap, 0, sizeof(g_global_bitmap));
-    return install_signal_handlers();
-}
-
-NfExecResult nf_engine_run_one(const uint8_t* data, size_t len) {
+NfExecResult run_one_inproc(const uint8_t* data, size_t len) {
     NfExecResult res {};
     std::memset(g_current_bitmap, 0, sizeof(g_current_bitmap));
 
@@ -148,14 +146,70 @@ NfExecResult nf_engine_run_one(const uint8_t* data, size_t len) {
     const uint64_t end_cycles = nf_read_rdtscp();
     res.exec_cycles = (end_cycles >= start_cycles) ? (end_cycles - start_cycles) : 0;
 
+    nf_classify_bitmap(g_current_bitmap);
     const uint32_t new_edges = nf_bitmap_diff_avx2(g_global_bitmap, g_current_bitmap);
     res.new_edge_count = new_edges;
     res.new_edge_found = (new_edges > 0) ? 1 : 0;
     return res;
 }
 
+} // namespace
+
+extern "C" {
+
+int32_t nf_engine_has_sanitizer(void) {
+#if defined(NEUROFUZZ_SANITIZER_ASAN) || defined(NEUROFUZZ_SANITIZER_UBSAN)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int32_t nf_engine_init(uint32_t timeout_ms) {
+    return nf_engine_init_with_mode(timeout_ms, NF_MODE_INPROC);
+}
+
+int32_t nf_engine_init_with_mode(uint32_t timeout_ms, int32_t mode) {
+    nf_forkserver_shutdown();
+    g_timeout_ms = timeout_ms;
+    if (mode == NF_MODE_FORKSERVER) {
+        g_active_mode = NF_MODE_FORKSERVER;
+        return nf_forkserver_init(timeout_ms);
+    }
+
+    g_active_mode = NF_MODE_INPROC;
+    g_active_bitmap = g_current_bitmap;
+    std::memset(g_current_bitmap, 0, sizeof(g_current_bitmap));
+    std::memset(g_global_bitmap, 0, sizeof(g_global_bitmap));
+    return install_signal_handlers();
+}
+
+void nf_engine_shutdown(void) {
+    if (g_active_mode == NF_MODE_FORKSERVER) {
+        nf_forkserver_shutdown();
+        g_active_mode = NF_MODE_INPROC;
+    }
+}
+
+NfExecResult nf_engine_run_one(const uint8_t* data, size_t len) {
+    if (g_active_mode == NF_MODE_FORKSERVER) {
+        return nf_forkserver_run_one(data, len);
+    }
+    return run_one_inproc(data, len);
+}
+
 const uint8_t* nf_engine_get_current_bitmap(void) {
+    if (g_active_mode == NF_MODE_FORKSERVER) {
+        return nf_forkserver_current_bitmap();
+    }
     return g_current_bitmap;
+}
+
+const char* nf_engine_get_last_crash_log(void) {
+    if (g_active_mode == NF_MODE_FORKSERVER) {
+        return nf_forkserver_last_crash_log();
+    }
+    return "";
 }
 
 } // extern "C"

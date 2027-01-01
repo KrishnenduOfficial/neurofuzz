@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::ffi::{c_char, CString};
+use std::ffi::{c_char, CStr, CString};
 use std::path::Path;
 
 pub const BITMAP_SIZE: usize = 65_536;
@@ -29,8 +29,12 @@ extern "C" {
     fn nf_bitmap_diff_avx2(global_map: *mut u8, current_map: *const u8) -> u32;
     fn nf_read_rdtscp() -> u64;
     fn nf_engine_init(timeout_ms: u32) -> i32;
+    fn nf_engine_init_with_mode(timeout_ms: u32, mode: i32) -> i32;
+    fn nf_engine_shutdown();
+    fn nf_engine_has_sanitizer() -> i32;
     fn nf_engine_run_one(data: *const u8, len: usize) -> NfExecResult;
     fn nf_engine_get_current_bitmap() -> *const u8;
+    fn nf_engine_get_last_crash_log() -> *const c_char;
 
     fn nf_onnx_load(model_path: *const c_char) -> i32;
     fn nf_onnx_top32_saliency(
@@ -124,9 +128,76 @@ pub fn read_rdtscp() -> u64 {
     unsafe { nf_read_rdtscp() }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineMode {
+    Inproc = 0,
+    Forkserver = 1,
+}
+
+/// RAII session guard ensuring any active forkserver worker/zygote is cleanly shut down.
+#[derive(Debug)]
+pub struct EngineSession {
+    mode: EngineMode,
+}
+
+impl EngineSession {
+    pub fn init(timeout_ms: u32, mode: EngineMode) -> Result<Self, String> {
+        let rc = init_engine_with_mode(timeout_ms, mode);
+        if rc == 0 {
+            Ok(Self { mode })
+        } else {
+            Err(format!(
+                "nf_engine_init_with_mode({timeout_ms}, {:?}) failed with status {rc}",
+                mode
+            ))
+        }
+    }
+
+    pub fn mode(&self) -> EngineMode {
+        self.mode
+    }
+}
+
+impl Drop for EngineSession {
+    fn drop(&mut self) {
+        shutdown_engine();
+    }
+}
+
 pub fn init_engine(timeout_ms: u32) -> i32 {
     // SAFETY: Installs POSIX signal handlers and zeroes internal 64KB coverage bitmaps.
     unsafe { nf_engine_init(timeout_ms) }
+}
+
+pub fn init_engine_with_mode(timeout_ms: u32, mode: EngineMode) -> i32 {
+    // SAFETY: Initializes either the in-process runner or the single-threaded Linux forkserver.
+    unsafe { nf_engine_init_with_mode(timeout_ms, mode as i32) }
+}
+
+pub fn shutdown_engine() {
+    // SAFETY: Safely tears down forkserver child processes and unmaps shared memory if active.
+    unsafe { nf_engine_shutdown() }
+}
+
+pub fn has_sanitizer() -> bool {
+    // SAFETY: Pure compile-time feature query returning 0 or 1.
+    unsafe { nf_engine_has_sanitizer() != 0 }
+}
+
+pub fn last_crash_log() -> Option<String> {
+    // SAFETY: `nf_engine_get_last_crash_log` always returns a valid NUL-terminated static C string.
+    let ptr = unsafe { nf_engine_get_last_crash_log() };
+    if ptr.is_null() {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    if s.trim().is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 pub fn run_one(data: &[u8]) -> NfExecResult {
@@ -338,9 +409,62 @@ mod tests {
             .top32_saliency(sample)
             .expect("top32_saliency should succeed");
         for d in &directives {
-            assert!(d.byte_offset < 1024);
+            assert!(
+                (d.byte_offset as usize) < sample.len(),
+                "directive offset {} exceeded sample len {}",
+                d.byte_offset,
+                sample.len()
+            );
             assert!(d.direction == 1 || d.direction == -1);
             assert_eq!(d.reserved, 0);
         }
+    }
+
+    #[test]
+    fn test_bitmap_diff_hit_bucket_transition() {
+        let mut global_map = [0u8; BITMAP_SIZE];
+        let mut current_map = [0u8; BITMAP_SIZE];
+
+        // First hit in bucket 0x01 (count = 1)
+        current_map[42] = 0x01;
+        assert_eq!(bitmap_diff_avx2(&mut global_map, &current_map), 1);
+        assert_eq!(global_map[42], 0x01);
+
+        // Repeat same bucket -> 0 new transitions
+        assert_eq!(bitmap_diff_avx2(&mut global_map, &current_map), 0);
+
+        // Same edge now hits deeper loop bucket 0x08 (count 4..7) -> 1 new transition!
+        current_map[42] = 0x08;
+        assert_eq!(bitmap_diff_avx2(&mut global_map, &current_map), 1);
+        assert_eq!(global_map[42], 0x09);
+
+        // Repeat bucket 0x08 -> 0 new transitions
+        assert_eq!(bitmap_diff_avx2(&mut global_map, &current_map), 0);
+    }
+
+    #[test]
+    fn test_forkserver_mode_real_coverage_and_shutdown() {
+        let _guard = ENGINE_LOCK.lock().unwrap();
+        let session = EngineSession::init(100, EngineMode::Forkserver)
+            .expect("forkserver should initialize cleanly");
+        assert_eq!(session.mode(), EngineMode::Forkserver);
+
+        let first = run_one(br#"{"forkserver": true}"#);
+        assert_eq!(first.crashed, 0);
+        assert_eq!(first.new_edge_found, 1);
+        assert!(first.new_edge_count > 0);
+        assert!(first.exec_cycles > 0);
+
+        let repeat = run_one(br#"{"forkserver": true}"#);
+        assert_eq!(repeat.crashed, 0);
+        assert_eq!(repeat.new_edge_found, 0);
+        assert_eq!(repeat.new_edge_count, 0);
+
+        let second = run_one(b"[10, 20, 30]");
+        assert_eq!(second.crashed, 0);
+        assert_eq!(second.new_edge_found, 1);
+        assert!(second.new_edge_count > 0);
+
+        drop(session);
     }
 }
