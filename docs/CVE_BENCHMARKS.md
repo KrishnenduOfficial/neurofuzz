@@ -37,3 +37,18 @@ This report separates **verified live measurements** from **pending 40-CVE campa
 - **Artifacts verified (`neurofuzz update --verify-manifest`):** 6 files (`adapter_model.safetensors` 36 MB, `adapter_config.json`, `tokenizer.json` 11 MB, `tokenizer_config.json`, `chat_template.jinja`, `README.md`; total `47 MB`).
 - **Offline schema & novelty check (`strategist_infer.py`):** `Schema valid: True`, `tokens=7`, `novel_vs_dict=2` relative to the 20 tokens in `targets/cjson/cjson.dict`.
 - **Release hygiene:** Model weights remain outside Git and are distributed as a checksummed release tarball (`neurofuzz-strategist-cjson-v2.0.0.tar.gz` + `.sha256`).
+
+## 6. Combined 4-Arm Evaluation (`cJSON` + `CVE-2019-1010239`, Modal 8 vCPU)
+
+Evaluated across 3 seeds (`42, 43, 44`) using the quantized `Q4_K_M` Brain 2 GGUF (`934.69 MiB`, SHA-256 `666adaded0d6b27289b8a5053345c5bb9b3280e5d865b362e5ea04ba081b70bc`):
+
+- **Standalone Brain 2 (5 stall contexts):**
+  - `heuristic`: `100%` valid JSON, `7.0` mean tokens (`2.0` novel vs. `cjson.dict`), `69.5 ms` median latency.
+  - `trained_qlora_gguf`: `60%` (`3/5`) direct GGUF JSON (`2/5` truncated at `-n 140` -> fallback), `6.8` mean tokens, **`3.8` novel vs. `cjson.dict` (`+90%`)**, `40.0 s` median CPU latency.
+- **Patched `cJSON` (3 seeds x `1.5 min`, `stall_sec=10`):**
+  - `havoc_only`: `1,128` median edges, `63,869.6` execs/s, `560` corpus seeds.
+  - `brain1_reflex`: `1,114` median edges, `62,701.1` execs/s, `543` corpus seeds, `99.38%` saliency cache hit rate.
+  - `brain1_heuristic`: **`1,129`** median edges, `62,042.0` execs/s, **`581`** corpus seeds, `99.33%` cache hit rate, `3` strategist calls.
+  - `brain1_trained_brain2`: `1,110` median edges, `26,158.5` execs/s (`-59%` from synchronous CPU LLM calls), `553` corpus seeds, `99.13%` cache hit rate, `2` strategist calls (`0` direct / `2` fallbacks).
+- **`CVE-2019-1010239` (`cJSON v1.7.8`, 3 seeds x `21s`):** All 4 arms triggered **`3 / 3` unique `SIGSEGV` crashes**.
+- **Engineering takeaway for `v2.1.0`:** Synchronous CPU GGUF inference trades too much hot-loop throughput (`-59%` execs/s); Brain 2 will move to an asynchronous background worker for the multi-CVE Magma benchmark wave.

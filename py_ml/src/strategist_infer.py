@@ -11,15 +11,68 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+_HELP_CACHE: dict[str, str] = {}
+
+SYSTEM_PROMPT = (
+    "You are NeuroFuzz Brain 2 (Strategist), an offline security-testing assistant. "
+    "Given a target parser name, sample corpus seeds, and optional harness context, "
+    "output strictly valid JSON with two keys: "
+    "`tokens` (list of short ASCII/hex format tokens to add to the fuzzer dictionary) and "
+    "`seeds_hex` (list of hex-encoded structural boundary inputs to break coverage stalls)."
+)
+
+STRATEGIST_JSON_SCHEMA = json.dumps(
+    {
+        "type": "object",
+        "properties": {
+            "tokens": {
+                "type": "array",
+                "items": {"type": "string", "maxLength": 20},
+                "minItems": 1,
+                "maxItems": 8,
+            },
+            "seeds_hex": {
+                "type": "array",
+                "items": {"type": "string", "maxLength": 48},
+                "minItems": 1,
+                "maxItems": 2,
+            },
+        },
+        "required": ["tokens", "seeds_hex"],
+        "additionalProperties": False,
+    },
+    separators=(",", ":"),
+)
+
+
+def _detect_cpu_threads(cap: int = 8) -> int:
+    """Respects Linux cgroup v2 CPU quotas so llama-cli avoids CFS throttling."""
+    cgroup_max = Path("/sys/fs/cgroup/cpu.max")
+    if cgroup_max.is_file():
+        try:
+            quota, period = cgroup_max.read_text(encoding="utf-8").strip().split()[:2]
+            if quota != "max" and int(period) > 0:
+                cpus = max(1, int(quota) // int(period))
+                return min(cpus, cap)
+        except Exception:
+            pass
+    try:
+        return max(1, min(len(os.sched_getaffinity(0)), cap))
+    except AttributeError:
+        return max(1, min(os.cpu_count() or 4, cap))
 
 
 def heuristic_stall_break(context: dict[str, Any]) -> dict[str, Any]:
     """Deterministic zero-dependency offline fallback for tests and CPU-only hosts."""
     target = str(context.get("target", "generic")).lower()
-    samples_hex = context.get("sample_seeds_hex", [])
+    samples_hex = context.get("sample_seeds_hex") or context.get("stalled_corpus_samples_hex") or []
     tokens: list[str] = []
     seeds: list[bytes] = []
 
@@ -31,7 +84,9 @@ def heuristic_stall_break(context: dict[str, Any]) -> dict[str, Any]:
         ]
     elif "png" in target:
         tokens = ["IHDR", "PLTE", "IDAT", "IEND", "tRNS", "zTXt"]
-        seeds = [b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00"]
+        seeds = [
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00"
+        ]
     elif "xml" in target:
         tokens = ["<?xml", "<!DOCTYPE", "<!ENTITY", "<![CDATA[", "xmlns"]
         seeds = [b"<?xml version='1.0'?><!DOCTYPE a [<!ENTITY x '1'>]><a>&x;</a>"]
@@ -49,30 +104,180 @@ def heuristic_stall_break(context: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _normalize_user_payload(context: dict[str, Any]) -> dict[str, Any]:
+    """Maps runtime neurofuzz stall context onto the exact QLoRA training payload schema."""
+    samples = context.get("stalled_corpus_samples_hex")
+    if not samples:
+        samples = context.get("sample_seeds_hex", [])
+    if not samples and context.get("recent_tokens"):
+        samples = [
+            str(tok).encode("utf-8", errors="ignore")[:64].hex()
+            for tok in context["recent_tokens"][:4]
+        ]
+    return {
+        "target": str(context.get("target", "generic")),
+        "stalled_corpus_samples_hex": [str(s)[:128] for s in list(samples)[:4]],
+        "harness_excerpt": str(context.get("harness_excerpt", ""))[:400],
+    }
+
+
+def _get_llama_help(llama_cli: str) -> str:
+    if llama_cli not in _HELP_CACHE:
+        try:
+            proc = subprocess.run(
+                [llama_cli, "--help"],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+            _HELP_CACHE[llama_cli] = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        except OSError:
+            _HELP_CACHE[llama_cli] = ""
+    return _HELP_CACHE[llama_cli]
+
+
+def _extract_strategist_json(raw_text: str) -> dict[str, Any] | None:
+    cleaned = _ANSI_RE.sub("", raw_text).strip()
+    if not cleaned:
+        return None
+
+    decoder = json.JSONDecoder()
+    found: list[dict[str, Any]] = []
+    idx = 0
+    while idx < len(cleaned):
+        brace = cleaned.find("{", idx)
+        if brace == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(cleaned, brace)
+            if isinstance(obj, dict) and ("tokens" in obj or "seeds_hex" in obj):
+                found.append(obj)
+            idx = max(end, brace + 1)
+        except json.JSONDecodeError:
+            idx = brace + 1
+
+    if not found:
+        return None
+
+    parsed = found[-1]
+    raw_tokens = parsed.get("tokens", [])
+    raw_seeds = parsed.get("seeds_hex", [])
+    if not isinstance(raw_tokens, list):
+        raw_tokens = []
+    if not isinstance(raw_seeds, list):
+        raw_seeds = []
+    valid_seeds: list[str] = []
+    for item in raw_seeds:
+        h = str(item).strip()
+        if not h:
+            continue
+        if len(h) % 2 == 1:
+            h = h[:-1]
+        if not h:
+            continue
+        try:
+            bytes.fromhex(h)
+            valid_seeds.append(h)
+        except ValueError:
+            continue
+    tokens = [str(t) for t in raw_tokens if str(t)][:32]
+    if not tokens and not valid_seeds:
+        return None
+    return {
+        "tokens": tokens,
+        "seeds_hex": valid_seeds[:16],
+    }
+
+
+def run_local_gguf_with_meta(
+    llama_cli: str,
+    gguf_path: Path,
+    context: dict[str, Any],
+    *,
+    timeout: int = 90,
+    max_tokens: int = 140,
+    strict_gguf: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    user_payload = _normalize_user_payload(context)
+    user_prompt = json.dumps(user_payload, sort_keys=True)
+    help_text = _get_llama_help(llama_cli)
+    threads = _detect_cpu_threads(cap=8)
+
+    cmd = [
+        llama_cli,
+        "-m",
+        str(gguf_path),
+        "-c",
+        "1024",
+        "-t",
+        str(threads),
+        "-n",
+        str(max_tokens),
+        "--temp",
+        "0.2",
+        "-p",
+        user_prompt,
+    ]
+    if "--system-prompt" in help_text:
+        cmd.extend(["--system-prompt", SYSTEM_PROMPT])
+    elif "-sys" in help_text:
+        cmd.extend(["-sys", SYSTEM_PROMPT])
+    if "--json-schema" in help_text:
+        cmd.extend(["--json-schema", STRATEGIST_JSON_SCHEMA])
+    if "--single-turn" in help_text:
+        cmd.append("--single-turn")
+    elif "--no-conversation" in help_text:
+        cmd.append("--no-conversation")
+    elif "-no-cnv" in help_text:
+        cmd.append("-no-cnv")
+    if "--simple-io" in help_text:
+        cmd.append("--simple-io")
+    if "--no-display-prompt" in help_text:
+        cmd.append("--no-display-prompt")
+    if "--no-warmup" in help_text:
+        cmd.append("--no-warmup")
+
+    meta: dict[str, Any] = {
+        "source": "heuristic_fallback",
+        "threads": threads,
+        "error": None,
+        "raw_preview": "",
+    }
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+            check=True,
+        )
+        raw = proc.stdout.strip()
+        meta["raw_preview"] = _ANSI_RE.sub("", raw)[-320:]
+        parsed = _extract_strategist_json(raw)
+        if parsed is not None:
+            meta["source"] = "gguf"
+            return parsed, meta
+        meta["error"] = "no_valid_strategist_json_in_gguf_output"
+    except subprocess.CalledProcessError as exc:
+        err_tail = ((exc.stderr or "") + " " + (exc.stdout or "")).strip()[-320:]
+        meta["error"] = f"CalledProcessError(rc={exc.returncode})"
+        meta["raw_preview"] = _ANSI_RE.sub("", err_tail)
+    except Exception as exc:
+        meta["error"] = f"{type(exc).__name__}: {exc}"
+
+    if strict_gguf:
+        raise RuntimeError(
+            f"Strict GGUF inference failed ({meta['error']}): {meta['raw_preview']}"
+        )
+    return heuristic_stall_break(context), meta
+
+
 def run_local_gguf(llama_cli: str, gguf_path: Path, context: dict[str, Any]) -> dict[str, Any]:
-    prompt = (
-        "Output ONLY valid JSON with keys `tokens` (array of strings) and `seeds_hex` "
-        "(array of hex strings) to break a fuzzing coverage stall.\n"
-        f"Context: {json.dumps(context, sort_keys=True)}\nJSON:"
-    )
-    proc = subprocess.run(
-        [llama_cli, "-m", str(gguf_path), "-n", "256", "--temp", "0.3", "-p", prompt],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
-    )
-    text = proc.stdout.strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        parsed = json.loads(text[start : end + 1])
-        if isinstance(parsed, dict) and ("tokens" in parsed or "seeds_hex" in parsed):
-            return {
-                "tokens": [str(t) for t in parsed.get("tokens", [])][:32],
-                "seeds_hex": [str(h) for h in parsed.get("seeds_hex", [])][:16],
-            }
-    return heuristic_stall_break(context)
+    result, _ = run_local_gguf_with_meta(llama_cli, gguf_path, context)
+    return result
 
 
 def main() -> None:
@@ -81,16 +286,38 @@ def main() -> None:
     parser.add_argument("--out", required=True, type=Path, help="Output JSON with tokens & seeds_hex")
     parser.add_argument("--gguf", type=Path, default=None, help="Optional local Q4_K_M GGUF model")
     parser.add_argument("--llama-cli", default="llama-cli", help="Path to local llama.cpp CLI binary")
+    parser.add_argument("--timeout", type=int, default=90, help="GGUF subprocess timeout in seconds")
+    parser.add_argument("--max-tokens", type=int, default=140, help="Max tokens for GGUF generation")
+    parser.add_argument("--strict-gguf", action="store_true", help="Fail instead of falling back to heuristic")
+    parser.add_argument("--meta-jsonl", type=Path, default=None, help="Optional JSONL telemetry log")
     args = parser.parse_args()
 
     ctx = json.loads(args.context.read_text(encoding="utf-8"))
     if args.gguf and args.gguf.is_file():
-        result = run_local_gguf(args.llama_cli, args.gguf, ctx)
+        result, meta = run_local_gguf_with_meta(
+            args.llama_cli,
+            args.gguf,
+            ctx,
+            timeout=args.timeout,
+            max_tokens=args.max_tokens,
+            strict_gguf=args.strict_gguf,
+        )
     else:
         result = heuristic_stall_break(ctx)
+        meta = {"source": "heuristic", "error": None, "raw_preview": ""}
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+
+    if args.meta_jsonl is not None:
+        args.meta_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            **meta,
+            "tokens_count": len(result.get("tokens", [])),
+            "seeds_hex_count": len(result.get("seeds_hex", [])),
+        }
+        with args.meta_jsonl.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
 
 
 if __name__ == "__main__":

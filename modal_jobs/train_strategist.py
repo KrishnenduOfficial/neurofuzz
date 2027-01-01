@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 import tarfile
 from pathlib import Path
 
@@ -25,6 +27,16 @@ image = (
 )
 
 
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Failed to load module spec for {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 @app.function(
     image=image,
     gpu="L4",
@@ -37,11 +49,12 @@ def train_strategist_remote(
     version: str = "v2.0.0",
     epochs: int = 2,
 ) -> str:
-    import sys
+    src_dir = Path("/root/py_ml_src")
+    if str(src_dir) not in sys.path:
+        sys.path.insert(0, str(src_dir))
 
-    sys.path.insert(0, "/root/py_ml_src")
-    from strategist_dataset import build_strategist_examples, load_warmup_inputs, write_jsonl
-    from train_strategist import train_qlora
+    dataset_mod = _load_module("strategist_dataset", src_dir / "strategist_dataset.py")
+    trainer_mod = _load_module("nf_train_strategist", src_dir / "train_strategist.py")
 
     archive = Path(f"/vol/warmup_data/{target}.tar.gz")
     if not archive.is_file():
@@ -53,13 +66,13 @@ def train_strategist_remote(
     with tarfile.open(archive, "r:gz") as tar:
         tar.extractall(path=extract_dir, filter="data")
 
-    blobs = load_warmup_inputs(extract_dir)
-    examples = build_strategist_examples(target_name=target, seed_blobs=blobs)
+    blobs = dataset_mod.load_warmup_inputs(extract_dir)
+    examples = dataset_mod.build_strategist_examples(target_name=target, seed_blobs=blobs)
     dataset_path = work_dir / "strategist_train.jsonl"
-    write_jsonl(examples, dataset_path)
+    dataset_mod.write_jsonl(examples, dataset_path)
 
     out_dir = Path(f"/vol/models/{target}/strategist/{version}")
-    manifest_path = train_qlora(
+    manifest_path = trainer_mod.train_qlora(
         dataset_path=dataset_path,
         out_dir=out_dir,
         target_name=target,
