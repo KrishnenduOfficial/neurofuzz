@@ -859,8 +859,12 @@ def run_magma_bench(
     targets: list[str] | None = None,
     version: str = "v2.1.0",
     seeds: list[int] | None = None,
-    minutes: float = 2.0,
-    stall_sec: int = 10,
+    minutes: float = 2.5,
+    stall_sec: int = 15,
+    plateau_edges: int = 10,
+    cold_start: bool = False,
+    rebuild_bins: bool = False,
+    out_name: str = "bench_summary.json",
 ) -> dict:
     """Step 3B 4-arm benchmark reusing cached Magma binaries when present."""
     vol.reload()
@@ -893,7 +897,7 @@ def run_magma_bench(
             if target not in MAGMA_TARGETS:
                 raise ValueError(f"Unsupported Magma target: {target}")
             cached_bin = Path(f"/vol/eval/magma_v1_3/bin/neurofuzz_{target}")
-            if cached_bin.is_file():
+            if cached_bin.is_file() and not rebuild_bins:
                 nf_bin = Path(f"/tmp/neurofuzz_{target}")
                 shutil.copy2(cached_bin, nf_bin)
                 os.chmod(nf_bin, 0o755)
@@ -902,10 +906,26 @@ def run_magma_bench(
             else:
                 patch_stats = _apply_magma_patches(magma_dir, target)
                 nf_bin, _ = _build_magma_neurofuzz(work_root, magma_dir, target, canary_obj)
+                cached_bin.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(nf_bin, cached_bin)
+                os.chmod(cached_bin, 0o755)
+                vol.commit()
+                _log(f"[{target}] Rebuilt and refreshed cached binary at {cached_bin}")
 
-            seed_staging = _stage_seeds(magma_dir, target, limit=64)
-            dict_cand = work_root / "targets" / target / f"{target}.dict"
-            dict_path = dict_cand if dict_cand.is_file() else None
+            if cold_start:
+                seed_staging = Path(f"/tmp/magma_cold_seeds/{target}")
+                if seed_staging.exists():
+                    shutil.rmtree(seed_staging)
+                seed_staging.mkdir(parents=True, exist_ok=True)
+                if target == "libpng":
+                    (seed_staging / "stub.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+                else:
+                    (seed_staging / "stub.xml").write_bytes(b"<a/>")
+                dict_path = None
+            else:
+                seed_staging = _stage_seeds(magma_dir, target, limit=64)
+                dict_cand = work_root / "targets" / target / f"{target}.dict"
+                dict_path = dict_cand if dict_cand.is_file() else None
 
             reflex_onnx = _train_brain1_for_magma_target(
                 work_root=work_root,
@@ -959,6 +979,8 @@ def run_magma_bench(
                             [
                                 "--stall-sec",
                                 str(stall_sec),
+                                "--plateau-edges",
+                                str(plateau_edges),
                                 "--strategist-cmd",
                                 f"python3 {work_root}/py_ml/src/strategist_infer.py "
                                 f"--context {{context}} --out {{out}}"
@@ -987,6 +1009,14 @@ def run_magma_bench(
                                 strat_fb += 1
                                 last_err = rec.get("error")
 
+                    injected_seeds = sum(
+                        int(m.group(1))
+                        for m in re.finditer(r"injected seeds=(\d+) tokens=(\d+)", combined)
+                    )
+                    injected_tokens = sum(
+                        int(m.group(2))
+                        for m in re.finditer(r"injected seeds=(\d+) tokens=(\d+)", combined)
+                    )
                     reached_ids = sorted(k for k, v in bugs.items() if v["reached"] > 0)
                     triggered_ids = sorted(k for k, v in bugs.items() if v["triggered"] > 0)
                     row = {
@@ -996,6 +1026,8 @@ def run_magma_bench(
                         "strategist_calls": strat_calls,
                         "strategist_gguf_direct": strat_gguf,
                         "strategist_fallbacks": strat_fb,
+                        "strategist_seeds_injected": injected_seeds,
+                        "strategist_tokens_injected": injected_tokens,
                         "last_strategist_error": last_err,
                         "bugs_reached_count": len(reached_ids),
                         "bugs_triggered_count": len(triggered_ids),
@@ -1029,13 +1061,15 @@ def run_magma_bench(
     summary = {
         "magma_rev": magma_rev,
         "version": version,
+        "cold_start": cold_start,
         "seeds": seed_list,
         "minutes_per_run": minutes,
         "stall_sec": stall_sec,
+        "plateau_edges": plateau_edges,
         "targets": bench_results,
         "llama_server_log_tail": srv_tail,
     }
-    out_path = Path("/vol/eval/magma_v1_3/bench_summary.json")
+    out_path = Path("/vol/eval/magma_v1_3") / out_name
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     vol.commit()
@@ -1048,8 +1082,12 @@ def main(
     targets: str = "libpng,libxml2",
     version: str = "v2.1.0",
     seeds: str = "42",
-    minutes: float = 2.0,
-    stall_sec: int = 10,
+    minutes: float = 2.5,
+    stall_sec: int = 15,
+    plateau_edges: int = 10,
+    cold_start: bool = False,
+    rebuild_bins: bool = False,
+    out_name: str = "bench_summary.json",
     wait: bool = False,
 ) -> None:
     target_list = [t.strip() for t in targets.split(",") if t.strip()]
@@ -1062,24 +1100,22 @@ def main(
             print(f"SPAWNED_CALL_ID={call.object_id}", flush=True)
             print("Result path on neurofuzz-vol: /eval/magma_v1_3/smoke_gate_report.json", flush=True)
     elif mode == "bench":
+        kwargs = dict(
+            targets=target_list,
+            version=version,
+            seeds=seed_list,
+            minutes=minutes,
+            stall_sec=stall_sec,
+            plateau_edges=plateau_edges,
+            cold_start=cold_start,
+            rebuild_bins=rebuild_bins,
+            out_name=out_name,
+        )
         if wait:
-            res = run_magma_bench.remote(
-                targets=target_list,
-                version=version,
-                seeds=seed_list,
-                minutes=minutes,
-                stall_sec=stall_sec,
-            )
-            print(json.dumps(res, indent=2), flush=True)
+            print(json.dumps(run_magma_bench.remote(**kwargs), indent=2), flush=True)
         else:
-            call = run_magma_bench.spawn(
-                targets=target_list,
-                version=version,
-                seeds=seed_list,
-                minutes=minutes,
-                stall_sec=stall_sec,
-            )
+            call = run_magma_bench.spawn(**kwargs)
             print(f"SPAWNED_CALL_ID={call.object_id}", flush=True)
-            print("Result path on neurofuzz-vol: /eval/magma_v1_3/bench_summary.json", flush=True)
+            print(f"Result path on neurofuzz-vol: /eval/magma_v1_3/{out_name}", flush=True)
     else:
         raise ValueError(f"Unsupported mode: {mode}")
