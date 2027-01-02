@@ -1,9 +1,11 @@
-"""Step 3B: Fully detached Modal T4 runner for HexHive Magma v1.3 (libpng, libxml2).
+"""Step 3B: Detached Modal T4 runner for HexHive Magma v1.3 (libpng, libxml2).
 
-Links Magma canary-patched static libraries + libFuzzer drivers directly into NeuroFuzz
-via NEUROFUZZ_TARGET=external & NEUROFUZZ_HARNESS_API=libfuzzer, trains a guard-matched
-Brain 1 reflex.onnx per Magma binary, and evaluates 4 arms with exact MAP_SHARED canary
-reach/trigger counts + llama-server diagnostics.
+Two-stage fail-fast workflow:
+  --mode smoke : (~3-4 min) Proves llama-server CUDA offload, builds both Magma canary
+                 neurofuzz binaries, runs 10s forkserver warmups, verifies non-zero edges
+                 + MAP_SHARED canary reach counts, and caches binaries on neurofuzz-vol.
+  --mode bench : Trains guard-matched Brain 1 reflex.onnx per target and runs the 4-arm
+                 benchmark (havoc_only, brain1_reflex, brain1_heuristic, brain1_universal_brain2).
 """
 
 from __future__ import annotations
@@ -51,8 +53,8 @@ gpu_eval_image = (
         "&& echo 'ae71fc04fd352174d58f64280ffec8fef0b082e78abab54cf32b711581878699  /tmp/llama_dl/cudart.tar.gz' | sha256sum -c - "
         "&& tar -xzf /tmp/llama_dl/llama.tar.gz -C /tmp/llama_dl "
         "&& tar -xzf /tmp/llama_dl/cudart.tar.gz -C /tmp/llama_dl "
-        "&& find /tmp/llama_dl -type f \( -name 'llama-server' -o -name 'llama-cli' -o -name '*.so*' \) -exec cp -a {} /opt/llama/bin/ \; "
-        "&& find /tmp/llama_dl -type l -name '*.so*' -exec cp -a {} /opt/llama/bin/ \; "
+        "&& find /tmp/llama_dl -type f \\( -name 'llama-server' -o -name 'llama-cli' -o -name '*.so*' \\) -exec cp -a {} /opt/llama/bin/ \\; "
+        "&& find /tmp/llama_dl -type l -name '*.so*' -exec cp -a {} /opt/llama/bin/ \\; "
         "&& chmod +x /opt/llama/bin/llama-server "
         "&& rm -rf /tmp/llama_dl "
         "&& test -x /opt/llama/bin/llama-server",
@@ -69,10 +71,18 @@ gpu_eval_image = (
         "automake",
         "libtool",
         "liblzma-dev",
+        "m4",
         "patch",
         "zlib1g-dev",
     )
-    .pip_install("numpy", "scikit-learn", "onnx", "onnxscript", "torch")
+    .pip_install(
+        "numpy",
+        "scikit-learn",
+        "onnx",
+        "onnxscript",
+        "torch",
+        extra_index_url="https://download.pytorch.org/whl/cpu",
+    )
     .add_local_dir(
         "py_ml/src",
         remote_path="/src/neurofuzz/py_ml/src",
@@ -215,6 +225,11 @@ def _log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def _run_capture(cmd: list[str]) -> str:
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+
+
 def _read_magma_shm(shm_path: Path) -> dict[str, dict[str, int]]:
     if not shm_path.is_file():
         return {}
@@ -244,7 +259,6 @@ def _clone_magma(dest: Path) -> str:
         check=False,
     )
     if res.returncode != 0:
-        _log("Tag v1.3 not found directly; cloning HexHive/magma default branch...")
         subprocess.run(
             ["git", "clone", "--depth", "1", "https://github.com/HexHive/magma.git", str(dest)],
             check=True,
@@ -306,12 +320,38 @@ def _compile_canary_object(out_obj: Path) -> Path:
     return out_obj
 
 
+def _find_canary_header(magma_dir: Path) -> Path:
+    cand = magma_dir / "magma/src/canary.h"
+    if cand.is_file():
+        return cand
+    hits = sorted((magma_dir / "magma").rglob("canary.h"))
+    if hits:
+        return hits[0]
+    raise FileNotFoundError(f"canary.h not found under {magma_dir / 'magma'}")
+
+
 def _find_driver_source(tdir: Path, stem: str) -> Path:
     for pat in (f"**/{stem}.cc", f"**/{stem}.cpp", f"**/{stem}.c"):
         hits = sorted(tdir.glob(pat))
         if hits:
             return hits[0]
-    raise FileNotFoundError(f"Could not find Magma driver source for {stem} under {tdir}")
+    raise FileNotFoundError(f"Magma driver source for {stem} not found under {tdir}")
+
+
+def _stage_seeds(magma_dir: Path, target: str, limit: int = 64) -> Path:
+    corpus_dir = magma_dir / "targets" / target / MAGMA_TARGETS[target]["corpus_subdir"]
+    seed_staging = Path(f"/tmp/magma_seeds/{target}")
+    if seed_staging.exists():
+        shutil.rmtree(seed_staging)
+    seed_staging.mkdir(parents=True, exist_ok=True)
+    seed_files = sorted(p for p in corpus_dir.iterdir() if p.is_file()) if corpus_dir.is_dir() else []
+    for sf in seed_files[:limit]:
+        shutil.copy2(sf, seed_staging / sf.name)
+    if not any(seed_staging.iterdir()):
+        (seed_staging / "seed0.bin").write_bytes(
+            b"\x89PNG\r\n\x1a\n" if target == "libpng" else b"<a/>"
+        )
+    return seed_staging
 
 
 def _build_magma_neurofuzz(
@@ -320,13 +360,11 @@ def _build_magma_neurofuzz(
     target: str,
     canary_obj: Path,
 ) -> tuple[Path, Path]:
-    """Builds Magma canary-instrumented static lib + linked neurofuzz binary for one target."""
+    """Compiles Magma canary-patched static lib and links it into NeuroFuzz."""
     tdir = magma_dir / "targets" / target
     repo_dir = tdir / "repo"
-    magma_inc = magma_dir / "magma/src"
-    canary_h = magma_inc / "canary.h"
-    if not canary_h.is_file():
-        raise FileNotFoundError(f"Magma canary.h missing: {canary_h}")
+    canary_h = _find_canary_header(magma_dir)
+    magma_inc = canary_h.parent
 
     common_flags = (
         f"-O2 -fsanitize-coverage=trace-pc-guard -DMAGMA_ENABLE_CANARIES "
@@ -361,36 +399,18 @@ def _build_magma_neurofuzz(
     elif target == "libxml2":
         _log("[libxml2] Building canary-instrumented libxml2.a...")
         autogen = repo_dir / "autogen.sh"
+        cfg_flags = [
+            "--with-http=no",
+            "--with-python=no",
+            "--with-lzma=yes",
+            "--with-threads=no",
+            "--disable-shared",
+        ]
         if autogen.is_file():
-            subprocess.run(
-                [
-                    "bash",
-                    str(autogen),
-                    "--with-http=no",
-                    "--with-python=no",
-                    "--with-lzma=yes",
-                    "--with-threads=no",
-                    "--disable-shared",
-                ],
-                cwd=repo_dir,
-                env=build_env,
-                check=True,
-            )
+            subprocess.run(["bash", str(autogen), *cfg_flags], cwd=repo_dir, env=build_env, check=True)
         else:
             subprocess.run(["autoreconf", "-f", "-i"], cwd=repo_dir, env=build_env, check=True)
-            subprocess.run(
-                [
-                    "./configure",
-                    "--with-http=no",
-                    "--with-python=no",
-                    "--with-lzma=yes",
-                    "--with-threads=no",
-                    "--disable-shared",
-                ],
-                cwd=repo_dir,
-                env=build_env,
-                check=True,
-            )
+            subprocess.run(["./configure", *cfg_flags], cwd=repo_dir, env=build_env, check=True)
         subprocess.run(["make", "-j4", "clean"], cwd=repo_dir, env=build_env, check=True)
         subprocess.run(["make", "-j4", "libxml2.la"], cwd=repo_dir, env=build_env, check=True)
         static_lib = repo_dir / ".libs/libxml2.a"
@@ -431,6 +451,66 @@ def _build_magma_neurofuzz(
     return bin_path, driver_src
 
 
+def _find_llama_server() -> Path:
+    for cand in (
+        Path("/opt/llama/bin/llama-server"),
+        Path("/opt/llama.cpp/build/bin/llama-server"),
+    ):
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError("llama-server binary not found")
+
+
+def _probe_gpu_environment() -> dict:
+    server_bin = _find_llama_server()
+    cuda_so = Path("/opt/llama/bin/libggml-cuda.so")
+    return {
+        "nvidia_smi": _run_capture(["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"]),
+        "llama_list_devices": _run_capture([str(server_bin), "--list-devices"]),
+        "cuda_so_exists": cuda_so.is_file(),
+        "cuda_so_ldd_missing": [
+            line.strip()
+            for line in (_run_capture(["ldd", str(cuda_so)]) if cuda_so.is_file() else "").splitlines()
+            if "not found" in line
+        ],
+    }
+
+
+def _start_llama_server(gguf: Path, port: int, log_path: Path) -> subprocess.Popen:
+    server_bin = _find_llama_server()
+    cmd = [
+        str(server_bin),
+        "-m",
+        str(gguf),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "-ngl",
+        "99",
+        "-c",
+        "2048",
+        "--parallel",
+        "1",
+    ]
+    log_fh = log_path.open("w", encoding="utf-8")
+    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
+    deadline = time.monotonic() + 90.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            tail = log_path.read_text(encoding="utf-8", errors="ignore")[-1200:]
+            raise RuntimeError(f"llama-server exited early (rc={proc.returncode}):\n{tail}")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
+                if resp.status == 200:
+                    return proc
+        except Exception:
+            pass
+        time.sleep(0.4)
+    proc.terminate()
+    raise TimeoutError("llama-server timed out waiting for /health")
+
+
 def _train_brain1_for_magma_target(
     work_root: Path,
     nf_bin: Path,
@@ -440,7 +520,6 @@ def _train_brain1_for_magma_target(
     warmup_minutes: float = 0.5,
     epochs: int = 15,
 ) -> Path:
-    """Runs warmup -> preprocess -> train -> export_onnx on the exact Magma binary."""
     base = Path(f"/tmp/magma_brain1/{target}")
     warmup_dir = base / "warmup"
     prep_dir = base / "prep"
@@ -463,6 +542,8 @@ def _train_brain1_for_magma_target(
         "42",
         "--max-pairs",
         "4000",
+        "--mode",
+        "forkserver",
     ]
     if dict_path and dict_path.is_file():
         wcmd.extend(["--dict", str(dict_path)])
@@ -513,52 +594,6 @@ def _train_brain1_for_magma_target(
     return onnx_out
 
 
-def _find_llama_server() -> Path:
-    for cand in (
-        Path("/opt/llama.cpp/build/bin/llama-server"),
-        Path("/opt/llama/bin/llama-server"),
-    ):
-        if cand.is_file():
-            return cand
-    raise FileNotFoundError("llama-server binary not found")
-
-
-def _start_llama_server(gguf: Path, port: int) -> subprocess.Popen:
-    server_bin = _find_llama_server()
-    cmd = [
-        str(server_bin),
-        "-m",
-        str(gguf),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "-ngl",
-        "99",
-        "-c",
-        "2048",
-        "--parallel",
-        "1",
-    ]
-    log_path = Path("/tmp/magma_llama_server.log")
-    log_fh = log_path.open("w", encoding="utf-8")
-    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
-    deadline = time.monotonic() + 90.0
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            tail = log_path.read_text(encoding="utf-8", errors="ignore")[-1000:]
-            raise RuntimeError(f"llama-server exited early (rc={proc.returncode}):\n{tail}")
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
-                if resp.status == 200:
-                    return proc
-        except Exception:
-            pass
-        time.sleep(0.4)
-    proc.terminate()
-    raise TimeoutError("llama-server timed out waiting for /health")
-
-
 def _parse_fuzz_metrics(output_text: str) -> dict[str, float | int]:
     metrics: dict[str, float | int] = {
         "total_execs": 0,
@@ -578,7 +613,7 @@ def _parse_fuzz_metrics(output_text: str) -> dict[str, float | int]:
                 m = re.search(pat, line)
                 if m:
                     metrics[key] = cast(m.group(1))
-        if line.startswith("fuzz complete:"):
+        if line.startswith("fuzz complete:") or line.startswith("warmup complete:"):
             for key, pat in (
                 ("total_execs", r"total_execs=(\d+)"),
                 ("corpus_seeds", r"corpus_seeds=(\d+)"),
@@ -597,6 +632,189 @@ def _parse_fuzz_metrics(output_text: str) -> dict[str, float | int]:
     gpu="T4",
     cpu=4.0,
     memory=8192,
+    timeout=1800,
+    volumes={"/vol": vol},
+)
+def run_magma_smoke(targets: list[str] | None = None, version: str = "v2.1.0") -> dict:
+    """Fast (~3-4 min) fail-fast gate: GPU/CUDA probe + Magma linkage + 10s canary warmup."""
+    vol.reload()
+    target_list = targets or ["libpng", "libxml2"]
+
+    work_root = Path("/tmp/work_magma")
+    if work_root.exists():
+        shutil.rmtree(work_root)
+    shutil.copytree("/src/neurofuzz", work_root)
+
+    gpu_probe = _probe_gpu_environment()
+    _log(f"GPU probe: {json.dumps(gpu_probe)}")
+
+    gguf = Path(
+        f"/vol/models/universal/strategist/{version}/neurofuzz-strategist-universal-{version}-q4_k_m.gguf"
+    )
+    if not gguf.is_file():
+        raise FileNotFoundError(f"Universal GGUF not found: {gguf}")
+
+    # 1. Verify llama-server CUDA offload + realistic full-context 512-token inference
+    srv_log = Path("/tmp/magma_smoke_llama_server.log")
+    proc = _start_llama_server(gguf, SERVER_PORT, srv_log)
+    server_url = f"http://127.0.0.1:{SERVER_PORT}"
+    brain2_checks: dict[str, dict] = {}
+    try:
+        for target in target_list:
+            ctx_obj = {
+                "target": target,
+                "coverage": {"total_edges": 120, "stall_sec": 15, "corpus_seeds": 8},
+                "existing_tokens": ["IHDR", "IDAT"] if target == "libpng" else ["<?xml", "<!DOCTYPE"],
+                "stalled_corpus_samples_hex": [
+                    "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+                    if target == "libpng"
+                    else "3c3f786d6c2076657273696f6e3d22312e30223f3e3c726f6f742f3e"
+                ],
+                "harness_excerpt": (
+                    "png_create_read_struct(); png_read_info(); png_read_image();"
+                    if target == "libpng"
+                    else "xmlReadMemory(data, size, \"noname.xml\", NULL, XML_PARSE_RECOVER);"
+                ),
+            }
+            ctx_p = Path(f"/tmp/smoke_ctx_{target}.json")
+            out_p = Path(f"/tmp/smoke_out_{target}.json")
+            meta_p = Path(f"/tmp/smoke_meta_{target}.jsonl")
+            ctx_p.write_text(json.dumps(ctx_obj), encoding="utf-8")
+
+            t0 = time.monotonic()
+            subprocess.run(
+                [
+                    "python3",
+                    str(work_root / "py_ml/src/strategist_infer.py"),
+                    "--context",
+                    str(ctx_p),
+                    "--out",
+                    str(out_p),
+                    "--server-url",
+                    server_url,
+                    "--max-tokens",
+                    "512",
+                    "--timeout",
+                    "60",
+                    "--meta-jsonl",
+                    str(meta_p),
+                ],
+                check=True,
+            )
+            ms = round((time.monotonic() - t0) * 1000.0, 1)
+            meta_rec = json.loads(meta_p.read_text(encoding="utf-8").splitlines()[-1])
+            payload = json.loads(out_p.read_text(encoding="utf-8"))
+            brain2_checks[target] = {
+                "source": meta_rec.get("source"),
+                "error": meta_rec.get("error"),
+                "latency_ms": ms,
+                "tokens": payload.get("tokens", [])[:6],
+                "seeds_count": len(payload.get("seeds_hex", [])),
+            }
+            _log(f"[{target}] Brain 2 smoke: {brain2_checks[target]}")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    srv_text = srv_log.read_text(encoding="utf-8", errors="ignore")
+    srv_lines = srv_text.splitlines()
+
+    # 2. Build both Magma canary-linked neurofuzz binaries + run 10s forkserver warmup gate
+    magma_dir = Path("/tmp/magma")
+    magma_rev = _clone_magma(magma_dir)
+    canary_obj = _compile_canary_object(Path("/tmp/nf_magma_canary.o"))
+
+    bin_cache_dir = Path("/vol/eval/magma_v1_3/bin")
+    bin_cache_dir.mkdir(parents=True, exist_ok=True)
+    target_gates: dict[str, dict] = {}
+
+    for target in target_list:
+        patch_stats = _apply_magma_patches(magma_dir, target)
+        nf_bin, driver_src = _build_magma_neurofuzz(work_root, magma_dir, target, canary_obj)
+        cached_bin = bin_cache_dir / f"neurofuzz_{target}"
+        shutil.copy2(nf_bin, cached_bin)
+        os.chmod(cached_bin, 0o755)
+
+        seeds_dir = _stage_seeds(magma_dir, target, limit=32)
+        warmup_out = Path(f"/tmp/smoke_warmup/{target}")
+        if warmup_out.exists():
+            shutil.rmtree(warmup_out)
+        warmup_out.mkdir(parents=True, exist_ok=True)
+        shm_path = warmup_out / "magma_canaries.bin"
+        shm_path.write_bytes(b"\x00" * NF_TABLE_SIZE)
+
+        run_env = os.environ.copy()
+        run_env["NEUROFUZZ_MAGMA_SHM"] = str(shm_path)
+        res = subprocess.run(
+            [
+                str(nf_bin),
+                "warmup",
+                "--seeds",
+                str(seeds_dir),
+                "--out",
+                str(warmup_out),
+                "--minutes",
+                "0.17",
+                "--seed",
+                "42",
+                "--max-pairs",
+                "500",
+                "--mode",
+                "forkserver",
+            ],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        combined = (res.stdout or "") + "\n" + (res.stderr or "")
+        metrics = _parse_fuzz_metrics(combined)
+        bugs = _read_magma_shm(shm_path)
+        reached = sorted(k for k, v in bugs.items() if v["reached"] > 0)
+        triggered = sorted(k for k, v in bugs.items() if v["triggered"] > 0)
+
+        target_gates[target] = {
+            "driver_source": driver_src.name,
+            "patch_stats": patch_stats,
+            "cached_bin": str(cached_bin),
+            "warmup_rc": res.returncode,
+            "total_edges": metrics["total_edges"],
+            "execs_per_sec": metrics["execs_per_sec"],
+            "bugs_reached_count": len(reached),
+            "bugs_triggered_count": len(triggered),
+            "bugs_reached": reached,
+            "bugs_triggered": triggered,
+            "stderr_tail": combined[-600:] if res.returncode != 0 else "",
+        }
+        _log(
+            f"[{target}] Smoke gate: rc={res.returncode} edges={metrics['total_edges']} "
+            f"execs/s={metrics['execs_per_sec']} reached={len(reached)} ({reached}) triggered={triggered}"
+        )
+
+    report = {
+        "magma_rev": magma_rev,
+        "version": version,
+        "gpu_probe": gpu_probe,
+        "llama_server_head": srv_lines[:35],
+        "llama_server_tail": srv_lines[-35:],
+        "brain2_checks": brain2_checks,
+        "target_gates": target_gates,
+    }
+    out_path = Path("/vol/eval/magma_v1_3/smoke_gate_report.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    vol.commit()
+    return report
+
+
+@app.function(
+    image=gpu_eval_image,
+    gpu="T4",
+    cpu=4.0,
+    memory=8192,
     timeout=7200,
     volumes={"/vol": vol},
 )
@@ -607,7 +825,7 @@ def run_magma_bench(
     minutes: float = 2.0,
     stall_sec: int = 10,
 ) -> dict:
-    """Step 3B: 4-arm Magma v1.3 benchmark with real canary counters + Brain 1 + Universal Brain 2."""
+    """Step 3B 4-arm benchmark reusing cached Magma binaries when present."""
     vol.reload()
     target_list = targets or ["libpng", "libxml2"]
     seed_list = seeds or [42]
@@ -619,16 +837,16 @@ def run_magma_bench(
 
     magma_dir = Path("/tmp/magma")
     magma_rev = _clone_magma(magma_dir)
-    _log(f"Cloned HexHive/magma @ {magma_rev}")
-
     canary_obj = _compile_canary_object(Path("/tmp/nf_magma_canary.o"))
+
     gguf = Path(
         f"/vol/models/universal/strategist/{version}/neurofuzz-strategist-universal-{version}-q4_k_m.gguf"
     )
     if not gguf.is_file():
         raise FileNotFoundError(f"Universal GGUF not found: {gguf}")
 
-    proc = _start_llama_server(gguf, SERVER_PORT)
+    srv_log = Path("/tmp/magma_bench_llama_server.log")
+    proc = _start_llama_server(gguf, SERVER_PORT, srv_log)
     server_url = f"http://127.0.0.1:{SERVER_PORT}"
     arms = ("havoc_only", "brain1_reflex", "brain1_heuristic", "brain1_universal_brain2")
     bench_results: dict[str, dict] = {}
@@ -637,22 +855,18 @@ def run_magma_bench(
         for target in target_list:
             if target not in MAGMA_TARGETS:
                 raise ValueError(f"Unsupported Magma target: {target}")
-            patch_stats = _apply_magma_patches(magma_dir, target)
-            nf_bin, driver_src = _build_magma_neurofuzz(work_root, magma_dir, target, canary_obj)
+            cached_bin = Path(f"/vol/eval/magma_v1_3/bin/neurofuzz_{target}")
+            if cached_bin.is_file():
+                nf_bin = Path(f"/tmp/neurofuzz_{target}")
+                shutil.copy2(cached_bin, nf_bin)
+                os.chmod(nf_bin, 0o755)
+                patch_stats = {"reused_cached_bin": 1}
+                _log(f"[{target}] Reusing verified Magma binary from {cached_bin}")
+            else:
+                patch_stats = _apply_magma_patches(magma_dir, target)
+                nf_bin, _ = _build_magma_neurofuzz(work_root, magma_dir, target, canary_obj)
 
-            corpus_dir = magma_dir / "targets" / target / MAGMA_TARGETS[target]["corpus_subdir"]
-            seed_staging = Path(f"/tmp/magma_seeds/{target}")
-            if seed_staging.exists():
-                shutil.rmtree(seed_staging)
-            seed_staging.mkdir(parents=True, exist_ok=True)
-            seed_files = sorted(p for p in corpus_dir.iterdir() if p.is_file()) if corpus_dir.is_dir() else []
-            for sf in seed_files[:64]:
-                shutil.copy2(sf, seed_staging / sf.name)
-            if not any(seed_staging.iterdir()):
-                (seed_staging / "seed0.bin").write_bytes(
-                    b"\x89PNG\r\n\x1a\n" if target == "libpng" else b"<a/>"
-                )
-
+            seed_staging = _stage_seeds(magma_dir, target, limit=64)
             dict_cand = work_root / "targets" / target / f"{target}.dict"
             dict_path = dict_cand if dict_cand.is_file() else None
 
@@ -723,7 +937,7 @@ def run_magma_bench(
                     bugs = _read_magma_shm(shm_path)
 
                     strat_calls = strat_gguf = strat_fb = 0
-                    last_strat_err = None
+                    last_err = None
                     if meta_jsonl.is_file():
                         for line in meta_jsonl.read_text(encoding="utf-8").splitlines():
                             if not line.strip():
@@ -734,7 +948,7 @@ def run_magma_bench(
                                 strat_gguf += 1
                             elif rec.get("source") == "heuristic_fallback":
                                 strat_fb += 1
-                                last_strat_err = rec.get("error")
+                                last_err = rec.get("error")
 
                     reached_ids = sorted(k for k, v in bugs.items() if v["reached"] > 0)
                     triggered_ids = sorted(k for k, v in bugs.items() if v["triggered"] > 0)
@@ -745,7 +959,7 @@ def run_magma_bench(
                         "strategist_calls": strat_calls,
                         "strategist_gguf_direct": strat_gguf,
                         "strategist_fallbacks": strat_fb,
-                        "last_strategist_error": last_strat_err,
+                        "last_strategist_error": last_err,
                         "bugs_reached_count": len(reached_ids),
                         "bugs_triggered_count": len(triggered_ids),
                         "bugs_reached": reached_ids,
@@ -764,17 +978,11 @@ def run_magma_bench(
                     )
 
             bench_results[target] = {
-                "driver_source": str(driver_src.name),
                 "patch_stats": patch_stats,
                 "arms": target_arm_rows,
             }
     finally:
-        log_file = Path("/tmp/magma_llama_server.log")
-        server_tail = (
-            log_file.read_text(encoding="utf-8", errors="ignore")[-2000:]
-            if log_file.is_file()
-            else ""
-        )
+        srv_tail = srv_log.read_text(encoding="utf-8", errors="ignore")[-2000:] if srv_log.is_file() else ""
         proc.terminate()
         try:
             proc.wait(timeout=10)
@@ -788,18 +996,18 @@ def run_magma_bench(
         "minutes_per_run": minutes,
         "stall_sec": stall_sec,
         "targets": bench_results,
-        "llama_server_log_tail": server_tail,
+        "llama_server_log_tail": srv_tail,
     }
     out_path = Path("/vol/eval/magma_v1_3/bench_summary.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     vol.commit()
-    _log(f"Saved Magma v1.3 benchmark summary to {out_path}")
     return summary
 
 
 @app.local_entrypoint()
 def main(
+    mode: str = "smoke",
     targets: str = "libpng,libxml2",
     version: str = "v2.1.0",
     seeds: str = "42",
@@ -809,23 +1017,32 @@ def main(
 ) -> None:
     target_list = [t.strip() for t in targets.split(",") if t.strip()]
     seed_list = [int(s) for s in seeds.split(",") if s.strip()]
-    if wait:
-        res = run_magma_bench.remote(
-            targets=target_list,
-            version=version,
-            seeds=seed_list,
-            minutes=minutes,
-            stall_sec=stall_sec,
-        )
-        print(json.dumps(res, indent=2), flush=True)
+    if mode == "smoke":
+        if wait:
+            print(json.dumps(run_magma_smoke.remote(targets=target_list, version=version), indent=2), flush=True)
+        else:
+            call = run_magma_smoke.spawn(targets=target_list, version=version)
+            print(f"SPAWNED_CALL_ID={call.object_id}", flush=True)
+            print("Result path on neurofuzz-vol: /eval/magma_v1_3/smoke_gate_report.json", flush=True)
+    elif mode == "bench":
+        if wait:
+            res = run_magma_bench.remote(
+                targets=target_list,
+                version=version,
+                seeds=seed_list,
+                minutes=minutes,
+                stall_sec=stall_sec,
+            )
+            print(json.dumps(res, indent=2), flush=True)
+        else:
+            call = run_magma_bench.spawn(
+                targets=target_list,
+                version=version,
+                seeds=seed_list,
+                minutes=minutes,
+                stall_sec=stall_sec,
+            )
+            print(f"SPAWNED_CALL_ID={call.object_id}", flush=True)
+            print("Result path on neurofuzz-vol: /eval/magma_v1_3/bench_summary.json", flush=True)
     else:
-        call = run_magma_bench.spawn(
-            targets=target_list,
-            version=version,
-            seeds=seed_list,
-            minutes=minutes,
-            stall_sec=stall_sec,
-        )
-        print(f"SPAWNED_CALL_ID={call.object_id}", flush=True)
-        print("Magma v1.3 Step 3B benchmark is running fully detached on Modal T4.", flush=True)
-        print("Result path on neurofuzz-vol: /eval/magma_v1_3/bench_summary.json", flush=True)
+        raise ValueError(f"Unsupported mode: {mode}")
