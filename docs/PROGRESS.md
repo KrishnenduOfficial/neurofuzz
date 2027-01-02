@@ -28,8 +28,8 @@
 
 ## 3. Next Immediate Action
 - **Status:** `v2.0.0`, `v2.0.1`, and `v2.1.0` core engineering (async Brain 2 Strategist, universal 8-family `Q4_K_M` GGUF, windowed `PlateauTracker`, and HexHive Magma v1.3 canary runner) complete on `feat/v2.1.0-async-strategist`.
-- **In Flight:** Cold-start Magma v1.3 plateau wave (`bench_coldstart_summary.json` on Modal T4).
-- **Release Gate:** Import cold-start summary into `README.md` and `docs/RELEASE_NOTES_v2.1.0.md`, merge `feat/v2.1.0-async-strategist` to `main` with green CI, tag `v2.1.0`, and attach the checksummed universal GGUF asset.
+- **Completed:** Cold-start Magma v1.3 plateau wave (`libpng`: **4.60x** mean edges / **5x** CVE reach via async Universal Brain 2; `libxml2`: continuous growth above plateau threshold) and all 7 CodeRabbit review fixes (merged in PR #21).
+- **Release Gate:** Merge final `v2.1.0` docs PR with green CI, tag `v2.1.0` on `main`, and stream the checksummed `940.4 MiB` universal GGUF + `LICENSE` + `NOTICE` directly from `neurofuzz-vol` to GitHub Releases.
 
 ---
 
