@@ -56,6 +56,9 @@ jobs:
       - name: Run Rust and FFI tests
         run: cargo test
 
+      - name: Verify multi-target build (zlib)
+        run: NEUROFUZZ_TARGET=zlib cargo check
+
   python-ml-ci:
     name: Python ML Workspace (ubuntu-24.04)
     runs-on: ubuntu-24.04

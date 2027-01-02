@@ -5,6 +5,36 @@ All notable changes to NeuroFuzz are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2027-01-02
+
+### Added
+- **Asynchronous Brain 2 Strategist Worker:** Moved local Brain 2 Strategist execution off the native fuzzing hot loop (`rust_core/src/strategist.rs`, `rust_core/src/main.rs`) to eliminate the `-59%` throughput stall observed in `v2.0.1` synchronous CPU calls.
+- **Windowed Coverage-Plateau Triggering:** Replaced strict zero-edge stall resets with `PlateauTracker` and `--plateau-edges <N>` (default `5`) over `--stall-sec` windows so Brain 2 triggers on low-growth plateaus on large targets.
+- **Persistent `llama-server` Backend & Universal Brain 2 (`v2.1.0`):** Added `--server-url` persistent HTTP inference, `-ngl` GPU offload, `max_tokens=512` default, and GBNF speed fix in `py_ml/src/strategist_infer.py`, alongside an 8-family universal QLoRA training pipeline (`modal_jobs/train_universal_brain2.py`) and 3-way GPU zero-shot shootout (`modal_jobs/eval_universal_brain2_shootout.py`).
+- **HexHive Magma v1.3 Evaluation Suite:** Added `modal_jobs/eval_magma_v1_3.py` integrating canary-patched `libpng` and `libxml2` via `NEUROFUZZ_TARGET=external` + `NEUROFUZZ_HARNESS_API=libfuzzer` with `MAP_SHARED` per-CVE reach/trigger counters (`%MAGMA_BUG%` patch substitution), T4 CUDA JIT warm-up, and both rich-corpus and cold-start benchmark modes.
+
+### Fixed
+- Substituted `%MAGMA_BUG%` placeholders per patch stem before applying HexHive Magma bug patches.
+- Added startup CUDA PTX JIT warm-up in `llama-server` runners and pinned server threads (`-t 4 -tb 4`) on 4-vCPU containers.
+- Updated `transformers` v5 `TrainingArguments` compatibility (`warmup_steps`) and Brain 1 `PYTHONPATH` / 64 MB ONNX export ceiling for 12.5k-edge targets (`libxml2`).
+
+## [2.0.1] - 2027-01-01
+
+### Added
+- Verified Brain 2 `cjson` QLoRA adapter bundle (`47 MB`, 6 files) and aligned `Q4_K_M` GGUF inference (`934.69 MiB`) with offline schema verification.
+- Added combined Modal 4-arm evaluation (`modal_jobs/eval_brain2_combined.py`) and documented empirical results in `docs/CVE_BENCHMARKS.md` (`+90%` novel tokens vs. `cjson.dict`, `3/3` `CVE-2019-1010239` triggers across all arms).
+
+## [2.0.0] - 2026-12-31
+
+### Added
+- **Milestone 2A (Throughput & Saliency):** Upgraded `asm/bitmap_diff_avx2.asm` to AFL-style 8-bit hit-count buckets, constrained ONNX saliency to in-bounds bytes (`0..min(len, 1024)`), added per-seed saliency caching (`99.5%–99.7%` hit rate), energy-weighted corpus scheduling, and cost-aware UCB1 (`2.69x` `cJSON` throughput recovery).
+- **Milestone 2B (Forkserver & Sanitizers):** Added persistent Linux forkserver (`--mode forkserver|inproc|auto`), static ASan/UBSan builds (`NEUROFUZZ_SANITIZER`), normalized crash deduplication, `LLVMFuzzerTestOneInput` shim (`NEUROFUZZ_HARNESS_API=libfuzzer`), and `NEUROFUZZ_TARGET=external`.
+- **Milestone 2C (Mutator, Repro & Minimize):** Added 13-op Havoc mutator, AFL/libFuzzer `--dict` token dictionaries, `neurofuzz repro`, `neurofuzz minimize` (`ddmin`), and a multi-stage `Dockerfile`.
+- **Milestone 2D (Brain 2 & CVE Suite):** Added Brain 2 Strategist QLoRA pipeline (`py_ml/src/strategist_dataset.py`, `train_strategist.py`, `strategist_infer.py`), `neurofuzz update --verify-manifest` / `--list-adapters`, 40-CVE ground-truth manifest, and `CVE-2019-1010239` 3-arm benchmark report (`docs/CVE_BENCHMARKS.md`).
+
+### Fixed
+- Propagated POSIX crash signals across FFI into crash triage JSON records and added a 2.5 s sanitizer symbolization grace window in forkserver mode.
+
 ## [1.0.0] - 2026-12-31
 
 ### Added
