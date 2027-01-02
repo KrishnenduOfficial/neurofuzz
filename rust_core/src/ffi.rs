@@ -231,6 +231,26 @@ pub fn copy_current_bitmap(out: &mut [u8; BITMAP_SIZE]) {
     }
 }
 
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+/// Terminates an entire Unix process group (`-pgid`) with `SIGKILL` (`9`).
+/// Isolates the POSIX `kill(2)` FFI call inside `ffi.rs`.
+#[cfg(unix)]
+pub fn kill_process_group(pgid: u32) {
+    if pgid == 0 || pgid > i32::MAX as u32 {
+        return;
+    }
+    const SIGKILL: std::ffi::c_int = 9;
+    // SAFETY: `kill(-pgid, SIGKILL)` is a standard POSIX syscall; `pgid > 0`
+    // guarantees we never signal PID 0 (caller's group) or PID -1 (all processes).
+    unsafe {
+        let _ = kill(-(pgid as std::ffi::c_int), SIGKILL);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

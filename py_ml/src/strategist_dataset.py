@@ -694,13 +694,12 @@ def build_universal_dataset(
             ]
 
         total_needed = examples_per_family + val_per_family
-        family_rows: list[dict[str, Any]] = []
+        prompt_groups: dict[str, list[dict[str, Any]]] = {}
         seen_keys: set[str] = set()
         attempts = 0
-        max_attempts = total_needed * 12
+        max_attempts = total_needed * 20
 
-        while len(family_rows) < total_needed and attempts < max_attempts:
-            attempts += 1
+        def _sample_example() -> dict[str, Any]:
             stage = stages[attempts % len(stages)]
             harness = harnesses[rng.randrange(len(harnesses))] if rng.random() < 0.8 else ""
 
@@ -718,22 +717,75 @@ def build_universal_dataset(
             k_seeds = min(len(seed_pool), 2)
             chosen_seeds = rng.sample(seed_pool, k=k_seeds)
 
-            ex = _make_chat_example(
+            return _make_chat_example(
                 target=family,
                 harness_excerpt=harness,
                 stalled_seeds=stalled_sample,
                 tokens=chosen_tokens,
                 next_seeds=chosen_seeds,
             )
-            dedup_key = ex["messages"][1]["content"] + "||" + ex["messages"][2]["content"]
+
+        collected = 0
+        while collected < total_needed and attempts < max_attempts:
+            attempts += 1
+            ex = _sample_example()
+            prompt_key = ex["messages"][1]["content"]
+            dedup_key = prompt_key + "||" + ex["messages"][2]["content"]
             if dedup_key in seen_keys:
                 continue
             seen_keys.add(dedup_key)
-            family_rows.append(ex)
+            prompt_groups.setdefault(prompt_key, []).append(ex)
+            collected += 1
 
-        rng.shuffle(family_rows)
-        val_examples.extend(family_rows[:val_per_family])
-        train_examples.extend(family_rows[val_per_family:])
+        grouped_items = list(prompt_groups.items())
+        rng.shuffle(grouped_items)
+
+        # Assign whole user-prompt groups to val or train so augmented variants never cross splits
+        fam_val: list[dict[str, Any]] = []
+        fam_train: list[dict[str, Any]] = []
+        val_prompts: set[str] = set()
+        train_prompts: set[str] = set()
+        remaining_groups: list[tuple[str, list[dict[str, Any]]]] = []
+
+        for prompt_key, group_rows in grouped_items:
+            if len(fam_val) + len(group_rows) <= val_per_family:
+                fam_val.extend(group_rows)
+                val_prompts.add(prompt_key)
+            else:
+                remaining_groups.append((prompt_key, group_rows))
+
+        for prompt_key, group_rows in remaining_groups:
+            if len(fam_train) + len(group_rows) <= examples_per_family:
+                fam_train.extend(group_rows)
+                train_prompts.add(prompt_key)
+
+        extra_attempts = 0
+        while len(fam_val) < val_per_family and extra_attempts < max_attempts:
+            attempts += 1
+            extra_attempts += 1
+            ex = _sample_example()
+            prompt_key = ex["messages"][1]["content"]
+            dedup_key = prompt_key + "||" + ex["messages"][2]["content"]
+            if prompt_key in train_prompts or dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            fam_val.append(ex)
+            val_prompts.add(prompt_key)
+
+        while len(fam_train) < examples_per_family and extra_attempts < max_attempts * 2:
+            attempts += 1
+            extra_attempts += 1
+            ex = _sample_example()
+            prompt_key = ex["messages"][1]["content"]
+            dedup_key = prompt_key + "||" + ex["messages"][2]["content"]
+            if prompt_key in val_prompts or dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            fam_train.append(ex)
+            train_prompts.add(prompt_key)
+
+        val_examples.extend(fam_val)
+        train_examples.extend(fam_train)
 
     rng.shuffle(train_examples)
     rng.shuffle(val_examples)

@@ -33,4 +33,8 @@ sha256sum -c neurofuzz-strategist-universal-v2.1.0-q4_k_m.gguf.sha256
 ./rust_core/target/release/neurofuzz update --verify-manifest manifest.json
 ```
 
+## Model License & Attribution
+
+`neurofuzz-strategist-universal-v2.1.0-q4_k_m.gguf` is a derivative work of [`Qwen/Qwen2.5-Coder-1.5B-Instruct`](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct) (Copyright 2024 Alibaba Cloud, licensed under the **Apache License 2.0**), modified via 4-bit QLoRA fine-tuning on NeuroFuzz's 8-family synthetic fuzzing dataset, merged, and quantized to `Q4_K_M` GGUF. See [`LICENSE`](../LICENSE) and [`NOTICE`](../NOTICE) for full terms and attribution.
+
 **Full Changelog:** https://github.com/KrishnenduOfficial/neurofuzz/compare/v2.0.1...v2.1.0

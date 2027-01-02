@@ -412,18 +412,10 @@ def main(
     seed: int = 42,
     minutes: float = 1.5,
     stall_sec: int = 10,
-    wait: bool = False,
+    spawn: bool = False,
 ) -> None:
-    if wait:
-        report = verify_async_server_gpu.remote(
-            target=target,
-            version=version,
-            seed=seed,
-            minutes=minutes,
-            stall_sec=stall_sec,
-        )
-        print(json.dumps(report, indent=2), flush=True)
-    else:
+    """Run CUDA llama-server verification (blocking by default; pass --spawn with `modal run --detach`)."""
+    if spawn:
         call = verify_async_server_gpu.spawn(
             target=target,
             version=version,
@@ -432,5 +424,14 @@ def main(
             stall_sec=stall_sec,
         )
         print(f"SPAWNED_CALL_ID={call.object_id}", flush=True)
-        print("Job is running fully detached on Modal. You can safely close this terminal.", flush=True)
+        print("Spawned async run (use `modal run --detach ... --spawn` to disconnect safely).", flush=True)
         print("Result path on neurofuzz-vol: /eval/server_gpu_cjson_v2.1.0/summary.json", flush=True)
+    else:
+        report = verify_async_server_gpu.remote(
+            target=target,
+            version=version,
+            seed=seed,
+            minutes=minutes,
+            stall_sec=stall_sec,
+        )
+        print(json.dumps(report, indent=2), flush=True)

@@ -295,14 +295,25 @@ def run_three_way_shootout(version: str = "v2.1.0") -> dict:
                     ms = round((time.monotonic() - t0) * 1000.0, 1)
                     meta_rec = json.loads(meta_p.read_text(encoding="utf-8").splitlines()[-1])
                     payload = json.loads(out_p.read_text(encoding="utf-8"))
-                    score = _score_prompt(
-                        item["target"], item["expected_tokens"], payload, is_noisy_blob
-                    )
+                    source = meta_rec.get("source")
+                    if source == "gguf":
+                        score = _score_prompt(
+                            item["target"], item["expected_tokens"], payload, is_noisy_blob
+                        )
+                    else:
+                        score = {
+                            "domain_hit": False,
+                            "clean_seed_count": 0,
+                            "exact_token_hits": 0,
+                            "json_leak": False,
+                            "tokens": [],
+                        }
                     row = {
                         "split": item["split"],
                         "target": item["target"],
                         "stage": item["stage"],
-                        "source": meta_rec.get("source"),
+                        "source": source,
+                        "inference_ok": source == "gguf",
                         "error": meta_rec.get("error"),
                         "latency_ms": ms,
                         **score,
@@ -324,17 +335,37 @@ def run_three_way_shootout(version: str = "v2.1.0") -> dict:
 
         def _agg(rows: list[dict]) -> dict:
             n = max(1, len(rows))
-            non_json = [r for r in rows if r["target"] != "cjson"]
+            direct_rows = [r for r in rows if r["source"] == "gguf"]
+            n_direct = len(direct_rows)
+            non_json_direct = [r for r in direct_rows if r["target"] != "cjson"]
             return {
                 "prompts": len(rows),
-                "gguf_direct_rate": round(sum(1 for r in rows if r["source"] == "gguf") / n, 3),
-                "domain_hit_rate": round(sum(1 for r in rows if r["domain_hit"]) / n, 3),
-                "clean_seed_rate": round(sum(1 for r in rows if r["clean_seed_count"] >= 1) / n, 3),
-                "mean_exact_token_hits": round(sum(r["exact_token_hits"] for r in rows) / n, 2),
+                "gguf_direct_prompts": n_direct,
+                "fallback_prompts": len(rows) - n_direct,
+                "gguf_direct_rate": round(n_direct / n, 3),
+                "domain_hit_rate": round(
+                    sum(1 for r in direct_rows if r["domain_hit"]) / n_direct, 3
+                )
+                if n_direct
+                else 0.0,
+                "clean_seed_rate": round(
+                    sum(1 for r in direct_rows if r["clean_seed_count"] >= 1) / n_direct, 3
+                )
+                if n_direct
+                else 0.0,
+                "mean_exact_token_hits": round(
+                    sum(r["exact_token_hits"] for r in direct_rows) / n_direct, 2
+                )
+                if n_direct
+                else 0.0,
                 "json_leak_rate_on_non_json": round(
-                    sum(1 for r in non_json if r["json_leak"]) / max(1, len(non_json)), 3
-                ),
-                "median_latency_ms": round(statistics.median(r["latency_ms"] for r in rows), 1),
+                    sum(1 for r in non_json_direct if r["json_leak"]) / len(non_json_direct), 3
+                )
+                if non_json_direct
+                else 0.0,
+                "median_latency_ms": round(statistics.median(r["latency_ms"] for r in rows), 1)
+                if rows
+                else 0.0,
             }
 
         unseen_rows = [r for r in per_prompt if r["split"] == "unseen_holdout"]
@@ -363,12 +394,13 @@ def run_three_way_shootout(version: str = "v2.1.0") -> dict:
 
 
 @app.local_entrypoint()
-def main(version: str = "v2.1.0", wait: bool = False) -> None:
-    if wait:
-        res = run_three_way_shootout.remote(version=version)
-        print(json.dumps(res, indent=2), flush=True)
-    else:
+def main(version: str = "v2.1.0", spawn: bool = False) -> None:
+    """Run 3-way shootout (blocking by default; pass --spawn with `modal run --detach`)."""
+    if spawn:
         call = run_three_way_shootout.spawn(version=version)
         print(f"SPAWNED_CALL_ID={call.object_id}", flush=True)
-        print("3-way GPU shootout is running fully detached on Modal T4.", flush=True)
+        print("Spawned async run (use `modal run --detach ... --spawn` to disconnect safely).", flush=True)
         print(f"Result path on neurofuzz-vol: /eval/universal_shootout_{version}/shootout_summary.json", flush=True)
+    else:
+        res = run_three_way_shootout.remote(version=version)
+        print(json.dumps(res, indent=2), flush=True)

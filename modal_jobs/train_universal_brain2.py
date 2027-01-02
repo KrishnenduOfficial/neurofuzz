@@ -270,18 +270,10 @@ def main(
     val_per_family: int = 16,
     epochs: int = 3,
     lr: float = 1.5e-4,
-    wait: bool = False,
+    spawn: bool = False,
 ) -> None:
-    if wait:
-        res = train_and_export_universal.remote(
-            version=version,
-            examples_per_family=examples_per_family,
-            val_per_family=val_per_family,
-            epochs=epochs,
-            learning_rate=lr,
-        )
-        print(json.dumps(res, indent=2), flush=True)
-    else:
+    """Train & export Universal Brain 2 (blocking by default; pass --spawn with `modal run --detach`)."""
+    if spawn:
         call = train_and_export_universal.spawn(
             version=version,
             examples_per_family=examples_per_family,
@@ -290,5 +282,14 @@ def main(
             learning_rate=lr,
         )
         print(f"SPAWNED_CALL_ID={call.object_id}", flush=True)
-        print("Universal Brain 2 training is running fully detached on Modal L4.", flush=True)
+        print("Spawned async run (use `modal run --detach ... --spawn` to disconnect safely).", flush=True)
         print(f"Summary path on neurofuzz-vol: /models/universal/strategist/{version}/train_summary.json", flush=True)
+    else:
+        res = train_and_export_universal.remote(
+            version=version,
+            examples_per_family=examples_per_family,
+            val_per_family=val_per_family,
+            epochs=epochs,
+            learning_rate=lr,
+        )
+        print(json.dumps(res, indent=2), flush=True)
