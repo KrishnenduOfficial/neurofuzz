@@ -288,8 +288,12 @@ def _apply_magma_patches(magma_dir: Path, target: str) -> dict[str, int]:
         if not pdir.is_dir():
             continue
         for patch in sorted(pdir.glob("*.patch")):
+            patch_text = patch.read_text(encoding="utf-8")
+            if kind == "bugs":
+                patch_text = patch_text.replace("%MAGMA_BUG%", patch.stem)
             r = subprocess.run(
-                ["git", "apply", "--whitespace=nowarn", str(patch)],
+                ["git", "apply", "--whitespace=nowarn", "-"],
+                input=patch_text,
                 cwd=repo_dir,
                 capture_output=True,
                 text=True,
@@ -299,7 +303,8 @@ def _apply_magma_patches(magma_dir: Path, target: str) -> dict[str, int]:
                 counts[key] += 1
             else:
                 r2 = subprocess.run(
-                    ["patch", "-p1", "-N", "-i", str(patch)],
+                    ["patch", "-p1", "-N"],
+                    input=patch_text,
                     cwd=repo_dir,
                     capture_output=True,
                     text=True,
@@ -490,12 +495,16 @@ def _start_llama_server(gguf: Path, port: int, log_path: Path) -> subprocess.Pop
         "99",
         "-c",
         "2048",
+        "-t",
+        "4",
+        "-tb",
+        "4",
         "--parallel",
         "1",
     ]
     log_fh = log_path.open("w", encoding="utf-8")
     proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
-    deadline = time.monotonic() + 90.0
+    deadline = time.monotonic() + 120.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             tail = log_path.read_text(encoding="utf-8", errors="ignore")[-1200:]
@@ -503,6 +512,23 @@ def _start_llama_server(gguf: Path, port: int, log_path: Path) -> subprocess.Pop
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
                 if resp.status == 200:
+                    t_warm = time.monotonic()
+                    warm_body = json.dumps(
+                        {
+                            "model": "strategist",
+                            "messages": [{"role": "user", "content": "warmup"}],
+                            "max_tokens": 8,
+                            "temperature": 0.0,
+                        }
+                    ).encode("utf-8")
+                    warm_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/chat/completions",
+                        data=warm_body,
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(warm_req, timeout=150) as wresp:
+                        wresp.read()
+                    _log(f"llama-server CUDA warmup completed in {time.monotonic() - t_warm:.1f}s")
                     return proc
         except Exception:
             pass
