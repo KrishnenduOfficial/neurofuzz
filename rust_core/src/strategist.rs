@@ -4,6 +4,8 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -375,16 +377,23 @@ fn run_strategist_worker(
     out_path: &Path,
     cancel: &AtomicBool,
 ) -> io::Result<Option<String>> {
-    let mut child = Command::new("sh")
-        .arg("-c")
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
         .arg(expanded_cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn()?;
+    #[cfg(unix)]
+    let child_pgid = child.id();
 
     loop {
         if cancel.load(Ordering::Relaxed) {
+            #[cfg(unix)]
+            crate::ffi::kill_process_group(child_pgid);
             let _ = child.kill();
             let _ = child.wait();
             return Ok(None);
@@ -523,15 +532,68 @@ mod tests {
         assert_eq!(corpus.len(), 2);
     }
 
+    #[cfg(target_os = "linux")]
+    fn is_pid_running(pid: u32) -> bool {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        stat.rsplit_once(") ")
+            .and_then(|(_, rest)| rest.chars().next())
+            .map(|state| state != 'Z' && state != 'X')
+            .unwrap_or(false)
+    }
+
     #[test]
     fn test_async_strategist_drop_cancels_slow_worker_quickly() {
         let mut corpus = Corpus::with_max_ram_bytes(DEFAULT_MAX_RAM_BYTES);
         corpus.add_seed(b"{}".to_vec());
-        let mut bridge = StrategistBridge::new(None, Some("exec sleep 30".to_string()));
+
+        let pid_file = std::env::temp_dir().join(format!(
+            "neurofuzz_strategist_desc_{}.pid",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&pid_file);
+        let cmd = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let mut bridge = StrategistBridge::new(None, Some(cmd));
 
         assert!(bridge.trigger_async("cjson", 100, 10, &corpus).unwrap());
+
+        // Wait for the background descendant process to start and record its PID.
+        let wait_start = Instant::now();
+        let desc_pid: u32 = loop {
+            if let Ok(raw) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(3),
+                "timed out waiting for descendant PID file"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        #[cfg(target_os = "linux")]
+        assert!(
+            is_pid_running(desc_pid),
+            "expected descendant PID {desc_pid} to be running before cancellation"
+        );
+
         let t0 = Instant::now();
         drop(bridge);
         assert!(t0.elapsed() < Duration::from_secs(2));
+
+        #[cfg(target_os = "linux")]
+        {
+            let reap_start = Instant::now();
+            while is_pid_running(desc_pid) && reap_start.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert!(
+                !is_pid_running(desc_pid),
+                "descendant PID {desc_pid} survived process-group cancellation"
+            );
+        }
+        let _ = fs::remove_file(&pid_file);
     }
 }

@@ -118,6 +118,9 @@ def test_universal_dataset_is_balanced_clean_and_disjoint_from_holdout() -> None
     train_ex, val_ex = build_universal_dataset(examples_per_family=24, val_per_family=4, seed=42)
     assert len(train_ex) == len(TRAIN_FAMILIES) * 24
     assert len(val_ex) == len(TRAIN_FAMILIES) * 4
+    train_prompts = {ex["messages"][1]["content"] for ex in train_ex}
+    val_prompts = {ex["messages"][1]["content"] for ex in val_ex}
+    assert train_prompts.isdisjoint(val_prompts)
 
     seen_targets = set()
     for ex in train_ex + val_ex:

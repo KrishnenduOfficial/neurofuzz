@@ -314,7 +314,12 @@ def _apply_magma_patches(magma_dir: Path, target: str) -> dict[str, int]:
                     counts[key] += 1
                 else:
                     counts["failed_patches"] += 1
-                    _log(f"[{target}] WARN: patch failed: {patch.name}")
+                    raise RuntimeError(
+                        f"[{target}] Magma patch failed: {patch.name}\n"
+                        f"git apply stderr: {(r.stderr or '').strip()}\n"
+                        f"patch -p1 stderr: {(r2.stderr or '').strip()}\n"
+                        f"patch -p1 stdout: {(r2.stdout or '').strip()}"
+                    )
     return counts
 
 
@@ -733,6 +738,7 @@ def run_magma_smoke(targets: list[str] | None = None, version: str = "v2.1.0") -
                     "512",
                     "--timeout",
                     "60",
+                    "--strict-gguf",
                     "--meta-jsonl",
                     str(meta_p),
                 ],
@@ -749,6 +755,10 @@ def run_magma_smoke(targets: list[str] | None = None, version: str = "v2.1.0") -
                 "seeds_count": len(payload.get("seeds_hex", [])),
             }
             _log(f"[{target}] Brain 2 smoke: {brain2_checks[target]}")
+            if brain2_checks[target]["source"] != "gguf" or brain2_checks[target]["error"]:
+                raise RuntimeError(
+                    f"[{target}] Brain 2 smoke check failed strict GGUF verification: {brain2_checks[target]}"
+                )
     finally:
         proc.terminate()
         try:
@@ -772,8 +782,6 @@ def run_magma_smoke(targets: list[str] | None = None, version: str = "v2.1.0") -
         patch_stats = _apply_magma_patches(magma_dir, target)
         nf_bin, driver_src = _build_magma_neurofuzz(work_root, magma_dir, target, canary_obj)
         cached_bin = bin_cache_dir / f"neurofuzz_{target}"
-        shutil.copy2(nf_bin, cached_bin)
-        os.chmod(cached_bin, 0o755)
 
         seeds_dir = _stage_seeds(magma_dir, target, limit=32)
         warmup_out = Path(f"/tmp/smoke_warmup/{target}")
@@ -813,6 +821,18 @@ def run_magma_smoke(targets: list[str] | None = None, version: str = "v2.1.0") -
         reached = sorted(k for k, v in bugs.items() if v["reached"] > 0)
         triggered = sorted(k for k, v in bugs.items() if v["triggered"] > 0)
 
+        _log(
+            f"[{target}] Smoke gate: rc={res.returncode} edges={metrics['total_edges']} "
+            f"execs/s={metrics['execs_per_sec']} reached={len(reached)} ({reached}) triggered={triggered}"
+        )
+        if res.returncode != 0 or metrics["total_edges"] <= 0 or len(reached) <= 0:
+            raise RuntimeError(
+                f"[{target}] Magma smoke gate failed (binary not cached): "
+                f"rc={res.returncode} edges={metrics['total_edges']} "
+                f"bugs_reached={len(reached)} stderr_tail={combined[-600:]}"
+            )
+        shutil.copy2(nf_bin, cached_bin)
+        os.chmod(cached_bin, 0o755)
         target_gates[target] = {
             "driver_source": driver_src.name,
             "patch_stats": patch_stats,
@@ -824,12 +844,8 @@ def run_magma_smoke(targets: list[str] | None = None, version: str = "v2.1.0") -
             "bugs_triggered_count": len(triggered),
             "bugs_reached": reached,
             "bugs_triggered": triggered,
-            "stderr_tail": combined[-600:] if res.returncode != 0 else "",
+            "stderr_tail": "",
         }
-        _log(
-            f"[{target}] Smoke gate: rc={res.returncode} edges={metrics['total_edges']} "
-            f"execs/s={metrics['execs_per_sec']} reached={len(reached)} ({reached}) triggered={triggered}"
-        )
 
     report = {
         "magma_rev": magma_rev,
@@ -1088,17 +1104,19 @@ def main(
     cold_start: bool = False,
     rebuild_bins: bool = False,
     out_name: str = "bench_summary.json",
-    wait: bool = False,
+    spawn: bool = False,
 ) -> None:
+    """Run Magma v1.3 smoke or benchmark job (blocking by default; pass --spawn with `modal run --detach`)."""
     target_list = [t.strip() for t in targets.split(",") if t.strip()]
     seed_list = [int(s) for s in seeds.split(",") if s.strip()]
     if mode == "smoke":
-        if wait:
-            print(json.dumps(run_magma_smoke.remote(targets=target_list, version=version), indent=2), flush=True)
-        else:
+        if spawn:
             call = run_magma_smoke.spawn(targets=target_list, version=version)
             print(f"SPAWNED_CALL_ID={call.object_id}", flush=True)
+            print("Spawned async run (use `modal run --detach ... --spawn` to disconnect safely).", flush=True)
             print("Result path on neurofuzz-vol: /eval/magma_v1_3/smoke_gate_report.json", flush=True)
+        else:
+            print(json.dumps(run_magma_smoke.remote(targets=target_list, version=version), indent=2), flush=True)
     elif mode == "bench":
         kwargs = dict(
             targets=target_list,
@@ -1111,11 +1129,12 @@ def main(
             rebuild_bins=rebuild_bins,
             out_name=out_name,
         )
-        if wait:
-            print(json.dumps(run_magma_bench.remote(**kwargs), indent=2), flush=True)
-        else:
+        if spawn:
             call = run_magma_bench.spawn(**kwargs)
             print(f"SPAWNED_CALL_ID={call.object_id}", flush=True)
+            print("Spawned async run (use `modal run --detach ... --spawn` to disconnect safely).", flush=True)
             print(f"Result path on neurofuzz-vol: /eval/magma_v1_3/{out_name}", flush=True)
+        else:
+            print(json.dumps(run_magma_bench.remote(**kwargs), indent=2), flush=True)
     else:
         raise ValueError(f"Unsupported mode: {mode}")

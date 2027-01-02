@@ -1,0 +1,14 @@
+NeuroFuzz
+Copyright 2026-2027 Krishnendu Bhattacherjee
+
+This product includes or distributes derivative model weights based on:
+
+- Qwen/Qwen2.5-Coder-1.5B-Instruct
+  Copyright 2024 Alibaba Cloud (Qwen Team)
+  Licensed under the Apache License, Version 2.0
+  Source: https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct
+
+Modifications made for NeuroFuzz Brain 2 (neurofuzz-strategist-universal-v2.1.0-q4_k_m.gguf):
+- Fine-tuned via 4-bit QLoRA on NeuroFuzz's synthetic 8-family fuzzing stall-context dataset.
+- Merged LoRA weights into the base model and quantized to Q4_K_M GGUF format via llama.cpp.
+- Distributed under the Apache License, Version 2.0. NeuroFuzz is an independent project and is not endorsed by Alibaba Cloud or the Qwen Team.
