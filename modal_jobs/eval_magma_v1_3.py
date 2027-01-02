@@ -576,10 +576,13 @@ def _train_brain1_for_magma_target(
     subprocess.run(wcmd, check=True)
 
     _log(f"[{target}] Brain 1 preprocess + train ({epochs} epochs) + ONNX export...")
+    py_ml_dir = work_root / "py_ml"
+    py_env = os.environ.copy()
+    py_env["PYTHONPATH"] = f"{py_ml_dir}:{py_ml_dir / 'src'}"
     subprocess.run(
         [
             "python3",
-            str(work_root / "py_ml/src/preprocess.py"),
+            str(py_ml_dir / "src/preprocess.py"),
             "--input-dir",
             str(warmup_dir),
             "--out-dir",
@@ -587,12 +590,14 @@ def _train_brain1_for_magma_target(
             "--seed",
             "42",
         ],
+        cwd=py_ml_dir,
+        env=py_env,
         check=True,
     )
     subprocess.run(
         [
             "python3",
-            str(work_root / "py_ml/src/train.py"),
+            str(py_ml_dir / "src/train.py"),
             "--dataset",
             str(prep_dir / "dataset.npz"),
             "--out-dir",
@@ -602,12 +607,14 @@ def _train_brain1_for_magma_target(
             "--seed",
             "42",
         ],
+        cwd=py_ml_dir,
+        env=py_env,
         check=True,
     )
     subprocess.run(
         [
             "python3",
-            str(work_root / "py_ml/src/export_onnx.py"),
+            str(py_ml_dir / "src/export_onnx.py"),
             "--weights",
             str(train_dir / "reflex_weights.pt"),
             "--out",
@@ -617,6 +624,8 @@ def _train_brain1_for_magma_target(
             "--max-size-mb",
             "64",
         ],
+        cwd=py_ml_dir,
+        env=py_env,
         check=True,
     )
     return onnx_out
