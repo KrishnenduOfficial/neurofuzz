@@ -1,4 +1,4 @@
-"""Brain 2 (Strategist) 4-bit QLoRA fine-tuning and manifest exporter for NeuroFuzz v2.0.
+"""Brain 2 (Strategist) 4-bit QLoRA fine-tuning and manifest exporter for NeuroFuzz v2.1.
 
 Defaults to Apache-2.0 `Qwen/Qwen2.5-Coder-1.5B-Instruct` with 4-bit NF4 QLoRA.
 Supports `--dry-run` for local 8 GB CPU validation without downloading base weights.
@@ -7,6 +7,7 @@ Supports `--dry-run` for local 8 GB CPU validation without downloading base weig
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -72,13 +73,16 @@ def train_qlora(
     out_dir: Path,
     target_name: str,
     base_model: str = DEFAULT_BASE_MODEL,
-    version: str = "v2.0.0",
-    epochs: int = 2,
+    version: str = "v2.1.0",
+    epochs: int = 3,
     lora_r: int = 16,
     lora_alpha: int = 32,
+    learning_rate: float = 1.5e-4,
+    val_dataset_path: Path | None = None,
     dry_run: bool = False,
 ) -> Path:
     num_examples = validate_dataset_jsonl(dataset_path)
+    num_val = validate_dataset_jsonl(val_dataset_path) if val_dataset_path else 0
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if dry_run:
@@ -91,6 +95,7 @@ def train_qlora(
                     "r": lora_r,
                     "lora_alpha": lora_alpha,
                     "num_examples": num_examples,
+                    "num_val_examples": num_val,
                 },
                 indent=2,
             )
@@ -132,26 +137,57 @@ def train_qlora(
     )
     model = get_peft_model(model, lora_cfg)
 
-    ds = load_dataset("json", data_files=str(dataset_path), split="train")
-    train_args = TrainingArguments(
-        output_dir=str(out_dir / "checkpoints"),
-        num_train_epochs=epochs,
-        per_device_train_batch_size=2,
-        gradient_accumulation_steps=4,
-        learning_rate=2e-4,
-        logging_steps=10,
-        save_strategy="no",
-        bf16=torch.cuda.is_bf16_supported(),
-        fp16=not torch.cuda.is_bf16_supported(),
-        report_to="none",
+    train_ds = load_dataset("json", data_files=str(dataset_path), split="train")
+    val_ds = (
+        load_dataset("json", data_files=str(val_dataset_path), split="train")
+        if val_dataset_path is not None
+        else None
     )
+
+    ta_params = inspect.signature(TrainingArguments.__init__).parameters
+    ta_kwargs: dict[str, Any] = {
+        "output_dir": str(out_dir / "checkpoints"),
+        "num_train_epochs": epochs,
+        "per_device_train_batch_size": 2,
+        "per_device_eval_batch_size": 2,
+        "gradient_accumulation_steps": 4,
+        "learning_rate": learning_rate,
+        "lr_scheduler_type": "cosine",
+        "warmup_steps": 20,
+        "logging_steps": 10,
+        "save_strategy": "no",
+        "bf16": torch.cuda.is_bf16_supported(),
+        "fp16": not torch.cuda.is_bf16_supported(),
+        "report_to": "none",
+    }
+    if val_ds is not None:
+        if "eval_strategy" in ta_params:
+            ta_kwargs["eval_strategy"] = "epoch"
+        elif "evaluation_strategy" in ta_params:
+            ta_kwargs["evaluation_strategy"] = "epoch"
+
+    ta_kwargs = {k: v for k, v in ta_kwargs.items() if k in ta_params}
+    train_args = TrainingArguments(**ta_kwargs)
     trainer = SFTTrainer(
         model=model,
         args=train_args,
-        train_dataset=ds,
+        train_dataset=train_ds,
+        eval_dataset=val_ds,
         processing_class=tokenizer,
     )
-    trainer.train()
+    train_result = trainer.train()
+    metrics: dict[str, Any] = {
+        "num_train_examples": num_examples,
+        "num_val_examples": num_val,
+        "epochs": epochs,
+        "learning_rate": learning_rate,
+        "lora_r": lora_r,
+        "lora_alpha": lora_alpha,
+        "train_metrics": dict(train_result.metrics),
+    }
+    if val_ds is not None:
+        metrics["eval_metrics"] = dict(trainer.evaluate())
+    (out_dir / "train_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
 
     adapter_dir = out_dir / "adapter"
     model.save_pretrained(str(adapter_dir))
@@ -164,21 +200,25 @@ def train_qlora(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Fine-tune Brain 2 Strategist QLoRA adapter")
     parser.add_argument("--dataset", required=True, type=Path)
+    parser.add_argument("--val-dataset", type=Path, default=None)
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--target", required=True)
     parser.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
-    parser.add_argument("--version", default="v2.0.0")
-    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--version", default="v2.1.0")
+    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--lr", type=float, default=1.5e-4)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     manifest = train_qlora(
         dataset_path=args.dataset,
+        val_dataset_path=args.val_dataset,
         out_dir=args.out_dir,
         target_name=args.target,
         base_model=args.base_model,
         version=args.version,
         epochs=args.epochs,
+        learning_rate=args.lr,
         dry_run=args.dry_run,
     )
     print(f"Strategist manifest written to {manifest}")

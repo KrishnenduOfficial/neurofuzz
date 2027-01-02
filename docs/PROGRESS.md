@@ -27,9 +27,9 @@
 ---
 
 ## 3. Next Immediate Action
-- **Status:** All v1.0.0 phases (`Phase 1`–`Phase 6`) complete and verified against `docs/SPEC.md` Section 5.
-- **Release:** `v1.0.0` tagged and published on GitHub.
-- **Future Work:** v2.0 roadmap (Brain 2 LoRA adapters, expanded target suite).
+- **Status:** `v2.0.0`, `v2.0.1`, and `v2.1.0` core engineering (async Brain 2 Strategist, universal 8-family `Q4_K_M` GGUF, windowed `PlateauTracker`, and HexHive Magma v1.3 canary runner) complete on `feat/v2.1.0-async-strategist`.
+- **In Flight:** Cold-start Magma v1.3 plateau wave (`bench_coldstart_summary.json` on Modal T4).
+- **Release Gate:** Import cold-start summary into `README.md` and `docs/RELEASE_NOTES_v2.1.0.md`, merge `feat/v2.1.0-async-strategist` to `main` with green CI, tag `v2.1.0`, and attach the checksummed universal GGUF asset.
 
 ---
 
@@ -71,3 +71,7 @@
 | 2026-12-31 | `P6-T1` | Added 4 end-to-end CLI integration tests (`update`, `warmup`, `triage`, missing-model `fuzz`) in `rust_core/tests/cli_integration.rs` and documented the v1.0 offline `strace`, `ffi.rs` unsafe-isolation, C++ exception-trap, and target timeout/memory audit in `docs/SECURITY_AUDIT.md`. | `cargo fmt --check`, `NEUROFUZZ_TARGET=cjson cargo clippy --all-targets -- -D warnings`, `NEUROFUZZ_TARGET=cjson cargo test -j 2` (31/31 unit + 4/4 integration passed); `strace -e trace=network` confirmed 0 network syscalls across `update`, `warmup`, and `fuzz` | 42f4255 |
 | 2026-12-31 | `P6-T2` | Added full `README.md` (polyglot architecture diagram, WSL2 Ubuntu setup, `cJSON` quickstart, CLI flag reference, Phase 5 DuckDB benchmark table, testing, security guarantee, Apache-2.0 license) and Keep a Changelog `CHANGELOG.md` for `v1.0.0` (`F1`–`F7`). | Automated link audit passed (0 broken relative links); automated CLI parity check passed (all 12 documented flags matched `./rust_core/target/release/neurofuzz --help`) | f218807 |
 | 2026-12-31 | `P6-T3` | Verified all 6 `docs/SPEC.md` Section 5 release criteria, ran final full Rust + Python test suites, finalized `docs/PROGRESS.md`, tagged `v1.0.0`, and published the GitHub Release. | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -j 2` (31/31 unit + 4/4 CLI integration passed); `pytest -v` (15/15 passed); GitHub Actions `ubuntu-24.04` CI 100% green | `v1.0.0` |
+| 2026-12-31 | `v2.0.0` | Completed Milestones 2A–2D (AVX2 hit-buckets, per-seed saliency cache, cost-aware UCB1, persistent forkserver + ASan/UBSan, `libfuzzer` shim, 13-op mutator, `repro`/`minimize`, Brain 2 QLoRA pipeline, `CVE-2019-1010239` 3-arm proof). | `cargo fmt/clippy/test` & `pytest` passed; `v2.0.0` tagged | `0a17dd0` |
+| 2027-01-01 | `v2.0.1` | Verified `cjson` Brain 2 adapter (`47 MB`) and `Q4_K_M` GGUF (`934.69 MiB`); ran Modal 4-arm evaluation documenting `+90%` novel tokens and `-59%` synchronous CPU stall. | `neurofuzz update --verify-manifest` & 4-arm eval passed; `v2.0.1` tagged | `6a42644` |
+| 2027-01-02 | `v2.1.0-CORE` | Implemented async Brain 2 worker, persistent `llama-server` HTTP backend, universal 8-family `Q4_K_M` GGUF, windowed `PlateauTracker` (`--plateau-edges`), and HexHive Magma v1.3 `MAP_SHARED` canary runner (`libpng` + `libxml2`: `24/24` runs, 5 CVEs triggered). | `cargo fmt/clippy/test` & `pytest` passed; cold-start plateau wave launched on Modal T4 | `519f9b7` |
+| 2027-01-02 | `v2.1.0-DOCS` | Updated `README.md`, `CHANGELOG.md`, `docs/PROGRESS.md`, and `docs/RELEASE_NOTES_v2.1.0.md` with verified `v2.1.0` GGUF SHA-256 pending cold-start Magma results. | Relative link check + `pytest` (21/21) verified | — |

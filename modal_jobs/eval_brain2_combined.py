@@ -1,4 +1,4 @@
-"""Merge verified Brain 2 QLoRA adapter -> Q4_K_M GGUF and run 4-arm combined eval."""
+"""Merge verified Brain 2 QLoRA adapter -> Q4_K_M GGUF and run live-streamed 4-arm eval."""
 
 from __future__ import annotations
 
@@ -85,6 +85,11 @@ eval_image = (
 )
 
 
+def _log(msg: str) -> None:
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -121,6 +126,7 @@ def merge_and_quantize_gguf(
     meta_path = bundle_dir / f"{gguf_name}.json"
 
     if gguf_path.is_file() and meta_path.is_file() and not force_rebuild:
+        _log(f"Reusing cached GGUF: {gguf_path}")
         return json.loads(meta_path.read_text(encoding="utf-8"))
 
     work_dir = Path(f"/tmp/merge_{target}_{version}")
@@ -128,6 +134,7 @@ def merge_and_quantize_gguf(
     f16_path = work_dir / "merged_f16.gguf"
     work_dir.mkdir(parents=True, exist_ok=True)
 
+    _log(f"Loading base model {base_model} + adapter {adapter_dir}...")
     tokenizer = AutoTokenizer.from_pretrained(str(adapter_dir))
     base = AutoModelForCausalLM.from_pretrained(
         base_model,
@@ -143,6 +150,7 @@ def merge_and_quantize_gguf(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
+    _log("Converting merged HF weights to F16 GGUF...")
     subprocess.run(
         [
             "python3",
@@ -155,6 +163,7 @@ def merge_and_quantize_gguf(
         ],
         check=True,
     )
+    _log(f"Quantizing F16 GGUF to {quant}...")
     subprocess.run(
         [
             "/opt/llama.cpp/build/bin/llama-quantize",
@@ -232,7 +241,7 @@ def _load_dict_tokens(dict_path: Path) -> set[str]:
 
 
 def _standalone_brain2_check(repo_dir: Path, gguf_path: Path, llama_cli: Path) -> dict:
-    # 1. Hard check: auto-detect llama-cli flags and verify real GGUF execution
+    _log("=== [STAGE 1/3] Standalone Brain 2 GGUF Check ===")
     help_proc = subprocess.run(
         [str(llama_cli), "--help"],
         capture_output=True,
@@ -255,9 +264,13 @@ def _standalone_brain2_check(repo_dir: Path, gguf_path: Path, llama_cli: Path) -
         smoke_cmd.append("--single-turn")
     elif "--no-conversation" in help_text:
         smoke_cmd.append("--no-conversation")
+    elif "-no-cnv" in help_text:
+        smoke_cmd.append("-no-cnv")
     if "--simple-io" in help_text:
         smoke_cmd.append("--simple-io")
 
+    _log("Running llama-cli smoke test...")
+    t_smoke = time.monotonic()
     smoke = subprocess.run(
         smoke_cmd,
         capture_output=True,
@@ -269,6 +282,7 @@ def _standalone_brain2_check(repo_dir: Path, gguf_path: Path, llama_cli: Path) -
         raise RuntimeError(
             f"llama-cli smoke test failed (rc={smoke.returncode}): {smoke.stderr[-500:]}"
         )
+    _log(f"llama-cli smoke test OK in {time.monotonic() - t_smoke:.1f}s")
 
     dict_tokens = _load_dict_tokens(repo_dir / "targets/cjson/cjson.dict")
     contexts = [
@@ -286,7 +300,10 @@ def _standalone_brain2_check(repo_dir: Path, gguf_path: Path, llama_cli: Path) -
     }
     for mode, extra_args in (
         ("heuristic", []),
-        ("trained_qlora_gguf", ["--llama-cli", str(llama_cli), "--gguf", str(gguf_path), "--timeout", "90"]),
+        (
+            "trained_qlora_gguf",
+            ["--llama-cli", str(llama_cli), "--gguf", str(gguf_path), "--timeout", "120"],
+        ),
     ):
         valid_json = 0
         gguf_direct = 0
@@ -295,14 +312,14 @@ def _standalone_brain2_check(repo_dir: Path, gguf_path: Path, llama_cli: Path) -
         novel_tokens = 0
         latencies_ms = []
         raw_outputs = []
-        for ctx_data in contexts:
+        for idx, ctx_data in enumerate(contexts, start=1):
             with tempfile.TemporaryDirectory() as tmp:
                 ctx_p = Path(tmp) / "ctx.json"
                 out_p = Path(tmp) / "out.json"
                 meta_p = Path(tmp) / "meta.jsonl"
                 ctx_p.write_text(json.dumps(ctx_data), encoding="utf-8")
                 t0 = time.monotonic()
-                proc = subprocess.run(
+                subprocess.run(
                     [
                         "python3",
                         str(repo_dir / "py_ml/src/strategist_infer.py"),
@@ -318,27 +335,37 @@ def _standalone_brain2_check(repo_dir: Path, gguf_path: Path, llama_cli: Path) -
                     text=True,
                     check=True,
                 )
-                latencies_ms.append(round((time.monotonic() - t0) * 1000.0, 1))
+                elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                latencies_ms.append(elapsed_ms)
                 meta_entry = json.loads(meta_p.read_text(encoding="utf-8").splitlines()[-1])
-                if meta_entry.get("source") == "gguf":
+                src = meta_entry.get("source")
+                if src == "gguf":
                     gguf_direct += 1
-                elif meta_entry.get("source") == "heuristic_fallback":
+                elif src == "heuristic_fallback":
                     fallbacks += 1
                 payload = json.loads(out_p.read_text(encoding="utf-8"))
                 toks = payload.get("tokens", [])
+                novel_here = sum(1 for t in toks if str(t) not in dict_tokens)
                 if isinstance(payload, dict) and isinstance(toks, list):
                     valid_json += 1
                     total_tokens += len(toks)
-                    novel_tokens += sum(1 for t in toks if str(t) not in dict_tokens)
+                    novel_tokens += novel_here
                     raw_outputs.append(
                         {
-                            "source": meta_entry.get("source"),
+                            "source": src,
                             "error": meta_entry.get("error"),
+                            "threads": meta_entry.get("threads"),
                             "raw_preview": meta_entry.get("raw_preview", "")[:180],
                             "tokens": toks[:8],
                             "seeds_hex_count": len(payload.get("seeds_hex", [])),
                         }
                     )
+                _log(
+                    f"  [standalone {mode} {idx}/{len(contexts)}] source={src} "
+                    f"latency={elapsed_ms/1000:.2f}s threads={meta_entry.get('threads')} "
+                    f"tokens={len(toks)} novel={novel_here} seeds={len(payload.get('seeds_hex', []))} "
+                    f"err={meta_entry.get('error')} sample={toks[:5]}"
+                )
         report[mode] = {
             "prompts": len(contexts),
             "valid_json_rate": round(valid_json / len(contexts), 3),
@@ -352,7 +379,8 @@ def _standalone_brain2_check(repo_dir: Path, gguf_path: Path, llama_cli: Path) -
     return report
 
 
-def _build_neurofuzz(repo_dir: Path) -> Path:
+def _build_neurofuzz(repo_dir: Path, label: str) -> Path:
+    _log(f"Building release neurofuzz binary ({label})...")
     env = os.environ.copy()
     env["NEUROFUZZ_TARGET"] = "cjson"
     env["NEUROFUZZ_SANITIZER"] = "none"
@@ -366,6 +394,7 @@ def _build_neurofuzz(repo_dir: Path) -> Path:
 
 
 def _run_four_arms_suite(
+    suite_label: str,
     repo_dir: Path,
     binary: Path,
     seeds_dir: Path,
@@ -383,9 +412,13 @@ def _run_four_arms_suite(
         "brain1_heuristic",
         "brain1_trained_brain2",
     ]
+    total_runs = len(seeds) * len(arms)
+    run_idx = 0
     rows = []
+
     for seed in seeds:
         for arm in arms:
+            run_idx += 1
             crashes_dir = out_root / f"seed_{seed}" / arm
             crashes_dir.mkdir(parents=True, exist_ok=True)
             cmd = [
@@ -407,10 +440,11 @@ def _run_four_arms_suite(
                 "cjson",
             ]
             env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            meta_jsonl = crashes_dir / "strategist_calls.jsonl"
             if arm == "havoc_only":
                 env["NEUROFUZZ_HAVOC_ONLY"] = "1"
-            meta_jsonl = crashes_dir / "strategist_calls.jsonl"
-            if arm == "brain1_heuristic":
+            elif arm == "brain1_heuristic":
                 cmd.extend(
                     [
                         "--stall-sec",
@@ -426,15 +460,40 @@ def _run_four_arms_suite(
                         str(stall_sec),
                         "--strategist-cmd",
                         f"python3 {repo_dir}/py_ml/src/strategist_infer.py --context {{context}} --out {{out}} "
-                        f"--llama-cli {llama_cli} --gguf {gguf_path} --timeout 90 --meta-jsonl {meta_jsonl}",
+                        f"--llama-cli {llama_cli} --gguf {gguf_path} --timeout 120 --meta-jsonl {meta_jsonl}",
                     ]
                 )
 
+            _log(
+                f"--- [{suite_label} {run_idx}/{total_runs}] START seed={seed} arm={arm} "
+                f"minutes={minutes} stall_sec={stall_sec} ---"
+            )
             t0 = time.monotonic()
-            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            stdout_lines: list[str] = []
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                stdout_lines.append(line)
+                stripped = line.rstrip()
+                if stripped:
+                    print(f"    [{suite_label} s={seed} {arm}] {stripped}", flush=True)
+            rc = proc.wait()
             elapsed = round(time.monotonic() - t0, 2)
-            metrics = _parse_fuzz_stdout(proc.stdout)
+            stdout_full = "".join(stdout_lines)
+            if rc != 0:
+                raise RuntimeError(
+                    f"neurofuzz failed (rc={rc}) for {suite_label} seed={seed} arm={arm}:\n"
+                    f"{stdout_full[-1000:]}"
+                )
 
+            metrics = _parse_fuzz_stdout(stdout_full)
             crash_bins = sorted(crashes_dir.glob("*.bin"))
             crash_jsons = sorted(crashes_dir.glob("*.json"))
             min_bytes = None
@@ -464,6 +523,14 @@ def _run_four_arms_suite(
                         strat_gguf += 1
                     elif rec.get("source") == "heuristic_fallback":
                         strat_fallbacks += 1
+
+            poc_str = f" poc={raw_bytes}->{min_bytes}B" if raw_bytes is not None else ""
+            _log(
+                f"+++ [{suite_label} {run_idx}/{total_runs}] DONE  seed={seed} arm={arm} "
+                f"elapsed={elapsed}s edges={metrics['total_edges']} execs/s={metrics['execs_per_sec']} "
+                f"seeds={metrics['corpus_seeds']} crashes={len(crash_jsons)}{poc_str} "
+                f"strat={strat_calls} (gguf_direct={strat_gguf} fallback={strat_fallbacks}) +++"
+            )
 
             rows.append(
                 {
@@ -512,7 +579,7 @@ def eval_four_arms(
     target: str = "cjson",
     version: str = "v2.0.0",
     seeds_csv: str = "42,43,44",
-    minutes: float = 1.0,
+    minutes: float = 2.0,
     stall_sec: int = 10,
     run_cve: bool = True,
     cve_minutes: float = 0.35,
@@ -541,12 +608,14 @@ def eval_four_arms(
             "patched_cjson_4arm": None,
             "cve_2019_1010239_4arm": None,
         }
-    patched_bin = _build_neurofuzz(work_patched)
 
+    _log("=== [STAGE 2/3] Patched cJSON 4-Arm Suite ===")
+    patched_bin = _build_neurofuzz(work_patched, "patched_cjson")
     eval_out = Path(f"/vol/eval/combined_{target}_{version}")
     eval_out.mkdir(parents=True, exist_ok=True)
 
     patched_results = _run_four_arms_suite(
+        suite_label="patched",
         repo_dir=work_patched,
         binary=patched_bin,
         seeds_dir=work_patched / "targets/cjson/seeds",
@@ -561,6 +630,7 @@ def eval_four_arms(
 
     cve_results = None
     if run_cve:
+        _log("=== [STAGE 3/3] CVE-2019-1010239 (cJSON v1.7.8) 4-Arm Suite ===")
         work_cve = Path("/tmp/work_cve")
         if work_cve.exists():
             shutil.rmtree(work_cve)
@@ -609,7 +679,7 @@ extern "C" int nf_target_fuzz_one(const uint8_t* data, size_t len) {
 """,
             encoding="utf-8",
         )
-        cve_bin = _build_neurofuzz(work_cve)
+        cve_bin = _build_neurofuzz(work_cve, "cve_2019_1010239")
         cve_seeds = Path("/tmp/cve_seeds")
         cve_seeds.mkdir(parents=True, exist_ok=True)
         (cve_seeds / "valid_object.json").write_text(
@@ -617,6 +687,7 @@ extern "C" int nf_target_fuzz_one(const uint8_t* data, size_t len) {
         )
 
         cve_results = _run_four_arms_suite(
+            suite_label="cve",
             repo_dir=work_cve,
             binary=cve_bin,
             seeds_dir=cve_seeds,
@@ -641,6 +712,7 @@ extern "C" int nf_target_fuzz_one(const uint8_t* data, size_t len) {
     report_path = eval_out / "combined_eval_summary.json"
     report_path.write_text(json.dumps(final_report, indent=2) + "\n", encoding="utf-8")
     vol.commit()
+    _log(f"Saved full report to {report_path}")
     return final_report
 
 
@@ -649,7 +721,7 @@ def main(
     target: str = "cjson",
     version: str = "v2.0.0",
     seeds: str = "42,43,44",
-    minutes: float = 1.0,
+    minutes: float = 2.0,
     stall_sec: int = 10,
     run_cve: bool = True,
     cve_minutes: float = 0.35,
@@ -658,15 +730,18 @@ def main(
     standalone_only: bool = False,
 ) -> None:
     if skip_merge:
-        gguf_path = f"/vol/models/{target}/strategist/{version}/neurofuzz-strategist-{target}-{version}-q4_k_m.gguf"
-        print("Using cached GGUF:", gguf_path)
+        gguf_path = (
+            f"/vol/models/{target}/strategist/{version}/"
+            f"neurofuzz-strategist-{target}-{version}-q4_k_m.gguf"
+        )
+        print("Using cached GGUF:", gguf_path, flush=True)
     else:
         gguf_meta = merge_and_quantize_gguf.remote(
             target=target,
             version=version,
             force_rebuild=force_rebuild,
         )
-        print("GGUF Ready:", json.dumps(gguf_meta, indent=2))
+        print("GGUF Ready:", json.dumps(gguf_meta, indent=2), flush=True)
         gguf_path = gguf_meta["gguf_path"]
 
     report = eval_four_arms.remote(
@@ -680,11 +755,11 @@ def main(
         cve_minutes=cve_minutes,
         standalone_only=standalone_only,
     )
-    print("Standalone Brain 2 Summary:")
-    print(json.dumps(report["standalone_brain2"], indent=2))
+    print("Standalone Brain 2 Summary:", flush=True)
+    print(json.dumps(report["standalone_brain2"], indent=2), flush=True)
     if report.get("patched_cjson_4arm"):
-        print("Patched cJSON Summary:")
-        print(json.dumps(report["patched_cjson_4arm"]["summary"], indent=2))
+        print("Patched cJSON Summary:", flush=True)
+        print(json.dumps(report["patched_cjson_4arm"]["summary"], indent=2), flush=True)
     if report.get("cve_2019_1010239_4arm"):
-        print("CVE-2019-1010239 Summary:")
-        print(json.dumps(report["cve_2019_1010239_4arm"]["summary"], indent=2))
+        print("CVE-2019-1010239 Summary:", flush=True)
+        print(json.dumps(report["cve_2019_1010239_4arm"]["summary"], indent=2), flush=True)

@@ -48,6 +48,8 @@ const BANDIT_BATCH_SIZE: usize = 32;
 const PROFILE_SAMPLE_STRIDE: u64 = 8;
 /// Live status reporting interval during fuzzing and warm-up runs.
 const STATS_INTERVAL: Duration = Duration::from_secs(5);
+/// Default minimum new edges per `stall_sec` window before triggering Brain 2 Strategist.
+const DEFAULT_PLATEAU_EDGES: u64 = 5;
 /// Exact 7-column CSV schema matching `docs/ARCHITECTURE.md` Section 4.
 const TELEMETRY_CSV_HEADER: &str =
     "fuzzer_name,target,seed_id,elapsed_sec,total_edges,total_execs,unique_crashes";
@@ -189,9 +191,13 @@ enum Commands {
         #[arg(long)]
         strategist_cmd: Option<String>,
 
-        /// Seconds without new coverage before triggering Brain 2 Strategist.
+        /// Seconds per coverage-growth window before checking for a Brain 2 Strategist plateau.
         #[arg(long, default_value_t = 60)]
         stall_sec: u64,
+
+        /// Trigger Brain 2 when fewer than this many new edges are found in `stall_sec` (1 = strict zero-edge stall).
+        #[arg(long, default_value_t = DEFAULT_PLATEAU_EDGES)]
+        plateau_edges: u64,
     },
 
     /// Read deduplicated `*.json` crash metadata files and print a summary table.
@@ -276,6 +282,7 @@ struct FuzzConfig {
     strategist_dir: Option<PathBuf>,
     strategist_cmd: Option<String>,
     stall_sec: u64,
+    plateau_edges: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -369,6 +376,7 @@ fn main() -> ExitCode {
             strategist_dir,
             strategist_cmd,
             stall_sec,
+            plateau_edges,
         } => run_fuzz(&FuzzConfig {
             seeds_dir: seeds,
             model_path: model,
@@ -385,6 +393,7 @@ fn main() -> ExitCode {
             strategist_dir,
             strategist_cmd,
             stall_sec,
+            plateau_edges,
         }),
         Commands::Triage { crashes } => run_triage(&crashes),
         Commands::Update {
@@ -651,6 +660,44 @@ fn print_warmup_stats(
 }
 
 /// Validates `--model` and runs the Brain 1 ONNX saliency + UCB1 Bandit fuzzing loop.
+/// Windowed coverage-plateau detector for Brain 2 Strategist triggering.
+#[derive(Debug, Clone, Copy)]
+struct PlateauTracker {
+    window_start: Instant,
+    window_edges: u64,
+    window: Duration,
+    min_new_edges: u64,
+}
+
+impl PlateauTracker {
+    fn new(now: Instant, window: Duration, min_new_edges: u64) -> Self {
+        Self {
+            window_start: now,
+            window_edges: 0,
+            window,
+            min_new_edges: min_new_edges.max(1),
+        }
+    }
+
+    fn record_edges(&mut self, new_edges: u32) {
+        self.window_edges = self.window_edges.saturating_add(u64::from(new_edges));
+    }
+
+    fn reset(&mut self, now: Instant) {
+        self.window_start = now;
+        self.window_edges = 0;
+    }
+
+    fn check_window(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.window_start) < self.window {
+            return false;
+        }
+        let is_plateau = self.window_edges < self.min_new_edges;
+        self.reset(now);
+        is_plateau
+    }
+}
+
 fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
     if !cfg.model_path.is_file() {
         return Err(io::Error::new(
@@ -730,7 +777,7 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
     let duration = Duration::from_secs_f64(cfg.minutes * 60.0);
     let start = Instant::now();
     let mut last_report = start;
-    let mut last_edge_time = start;
+    let mut plateau = PlateauTracker::new(start, stall_threshold, cfg.plateau_edges);
 
     let mut total_execs: u64 = 0;
     let mut total_edges: u64 = 0;
@@ -875,21 +922,34 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
         }
 
         bandit.update(arm, batch_new_edges, batch_cycles);
-        if batch_new_edges > 0 {
-            last_edge_time = Instant::now();
-        } else if strategist.is_enabled() && last_edge_time.elapsed() >= stall_threshold {
-            match strategist.on_stall(
-                &cfg.target_name,
-                total_execs,
-                total_edges,
-                &mut corpus,
-                &mut dict,
-                cfg.max_corpus,
-            ) {
+        plateau.record_edges(batch_new_edges);
+        if strategist.is_in_flight() {
+            match strategist.poll_completed(&mut corpus, &mut dict, cfg.max_corpus) {
+                Ok(Some(report)) => {
+                    if report.stats.seeds_added > 0 || report.stats.tokens_added > 0 {
+                        println!(
+                            "strategist async #{} completed in {:.1}s: injected seeds={} tokens={} (corpus={} dict={})",
+                            report.trigger_id,
+                            report.elapsed.as_secs_f64(),
+                            report.stats.seeds_added,
+                            report.stats.tokens_added,
+                            corpus.len(),
+                            dict.len()
+                        );
+                    }
+                    plateau.reset(Instant::now());
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("warning: async strategist worker failed: {err}");
+                    plateau.reset(Instant::now());
+                }
+            }
+        } else if strategist.is_enabled() && plateau.check_window(Instant::now()) {
+            match strategist.poll_watch_dir(&mut corpus, &mut dict, cfg.max_corpus) {
                 Ok(st) if st.seeds_added > 0 || st.tokens_added > 0 => {
                     println!(
-                        "strategist trigger #{}: injected seeds={} tokens={} (corpus={} dict={})",
-                        strategist.trigger_count(),
+                        "strategist watch_dir: injected seeds={} tokens={} (corpus={} dict={})",
                         st.seeds_added,
                         st.tokens_added,
                         corpus.len(),
@@ -897,9 +957,23 @@ fn run_fuzz(cfg: &FuzzConfig) -> io::Result<()> {
                     );
                 }
                 Ok(_) => {}
-                Err(err) => eprintln!("warning: strategist stall hook failed: {err}"),
+                Err(err) => eprintln!("warning: strategist watch_dir poll failed: {err}"),
             }
-            last_edge_time = Instant::now();
+            if strategist.has_cmd() && !strategist.is_in_flight() {
+                match strategist.trigger_async(&cfg.target_name, total_execs, total_edges, &corpus)
+                {
+                    Ok(true) => {
+                        println!(
+                            "strategist trigger #{}: dispatched async worker (corpus={} edges={})",
+                            strategist.trigger_count(),
+                            corpus.len(),
+                            total_edges
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => eprintln!("warning: strategist async dispatch failed: {err}"),
+                }
+            }
         }
 
         if last_report.elapsed() >= STATS_INTERVAL {
@@ -1262,6 +1336,7 @@ mod tests {
             strategist_dir: None,
             strategist_cmd: None,
             stall_sec: 60,
+            plateau_edges: DEFAULT_PLATEAU_EDGES,
         })
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
@@ -1306,5 +1381,26 @@ mod tests {
         assert_eq!(records[1].hash, "0000000000000002");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_plateau_tracker_triggers_on_low_growth_and_resets_on_progress() {
+        let t0 = Instant::now();
+        let mut tracker = PlateauTracker::new(t0, Duration::from_secs(10), 5);
+
+        // Before window elapses: never triggers
+        tracker.record_edges(2);
+        assert!(!tracker.check_window(t0 + Duration::from_secs(5)));
+
+        // Healthy edge growth (>= 5) suppresses trigger and starts fresh window
+        tracker.record_edges(4);
+        assert!(!tracker.check_window(t0 + Duration::from_secs(10)));
+
+        // Low trickle (3 < 5) over next window triggers plateau
+        tracker.record_edges(3);
+        assert!(tracker.check_window(t0 + Duration::from_secs(20)));
+
+        // Immediately after reset, does not re-trigger before next window expires
+        assert!(!tracker.check_window(t0 + Duration::from_secs(25)));
     }
 }
