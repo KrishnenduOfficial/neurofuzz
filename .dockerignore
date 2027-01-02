@@ -1,0 +1,14 @@
+.git
+.github
+.pytest_cache
+__pycache__
+*.pyc
+py_ml/.venv
+rust_core/target
+warmup_data
+crashes
+models/**/*.gguf
+models/**/*.pt
+models/**/*.npz
+*.csv
+*.tar.gz

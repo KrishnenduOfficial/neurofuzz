@@ -17,7 +17,11 @@
 * **`libxml2`:** `8.6k–9.7k execs/s`, `7/17` CVEs reached, `XML009` and `XML017` triggered.
 
 ### Cold-Start Minimal-Seed Plateau Wave
-* _TODO before publishing: paste verified edge/CVE/Brain-2 injection summary from `/eval/magma_v1_3/bench_coldstart_summary.json`._
+* **`libpng` (8-byte PNG header stub, 2.5 min, `--stall-sec 15 --plateau-edges 10`, no `--dict`):**
+  * `havoc_only`: `280.7` mean edges (`34.9k execs/s`), `1/7` CVEs reached (`PNG006`), `0` triggered.
+  * `brain1_heuristic`: `837.0` mean edges (**`2.98x`**), `5/7` CVEs reached, `2` triggered (`PNG003` 3/3, `PNG007` 1/3), `10` strategist calls (`10` seeds / `18` tokens).
+  * `brain1_universal_brain2`: **`1,291.7` mean edges (`4.60x`, peak `2,116` / `7.93x` on seed `42`)**, `32.5k execs/s` (`-6.7%` vs. `havoc_only`), `6` strategist calls (`5/6` direct GGUF at `105–116 tok/s`, `18` seeds / `23` tokens injected), **`5/7` CVEs reached** (sole cold-start arm reaching `PNG004`), `PNG003` triggered.
+* **`libxml2` (`<a/>` stub, 2.5 min):** Continuous edge discovery (~10k–11k edges, `2/17` CVEs reached across all arms) stayed above the `10` edges / `15 s` plateau threshold, so Brain 2 did not trigger during the 2.5-minute window.
 
 ## Release Artifacts & Integrity
 
