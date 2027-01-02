@@ -312,21 +312,25 @@ Brain 2 is trained with 4-bit NF4 QLoRA on top of Apache-2.0 `Qwen/Qwen2.5-Coder
 1. **Synthesize training pairs** from your target's coverage-expanding warm-up seeds and harness source:
    ```bash
    source py_ml/.venv/bin/activate
+   mkdir -p datasets/strategist_mytarget
    PYTHONPATH=py_ml:py_ml/src python3 py_ml/src/strategist_dataset.py \
      --target mytarget \
-     --warmup-dir warmup_data/mytarget \
+     --inputs warmup_data/mytarget \
      --harness targets/mytarget/harness.cpp \
-     --out-dir datasets/strategist_mytarget
+     --out datasets/strategist_mytarget/train.jsonl
    ```
-2. **Run QLoRA fine-tuning** (local CUDA GPU via `py_ml/src/train_strategist.py`, or detached on Modal via `modal_jobs/train_strategist.py`):
+2. **Run QLoRA adapter fine-tuning** (local CUDA GPU via `py_ml/src/train_strategist.py`, or on Modal via `modal_jobs/train_strategist.py`, which outputs a LoRA adapter bundle and `manifest.json`):
    ```bash
    # Dry-run schema + manifest check on CPU (no GPU needed)
    PYTHONPATH=py_ml:py_ml/src python3 py_ml/src/train_strategist.py \
+     --target mytarget \
      --dataset datasets/strategist_mytarget/train.jsonl \
      --out-dir models/strategist_mytarget \
      --dry-run
 
-   # Full Modal GPU QLoRA fine-tune + GGUF Q4_K_M quantization
+   # Upload warm-up archive to neurofuzz-vol, then train the LoRA adapter on Modal GPU
+   tar -czf /tmp/mytarget.tar.gz -C warmup_data/mytarget .
+   py_ml/.venv/bin/modal volume put --force neurofuzz-vol /tmp/mytarget.tar.gz /warmup_data/mytarget.tar.gz
    py_ml/.venv/bin/modal run --detach modal_jobs/train_strategist.py --target mytarget
    ```
 
@@ -336,7 +340,7 @@ Brain 2 is trained with 4-bit NF4 QLoRA on top of Apache-2.0 `Qwen/Qwen2.5-Coder
    ```bash
    (cd py_ml && .venv/bin/pytest -v tests/test_strategist.py)
    ```
-3. Train, merge LoRA weights, quantize to `Q4_K_M` GGUF, and generate a SHA-256 `manifest.json` on Modal L4 GPU:
+3. Train, write the adapter `manifest.json`, merge LoRA weights, and quantize to `Q4_K_M` GGUF (+ `.sha256`) on Modal L4 GPU:
    ```bash
    # Blocking run by default; add `--detach` + `--spawn` to disconnect safely
    py_ml/.venv/bin/modal run --detach modal_jobs/train_universal_brain2.py \
@@ -347,9 +351,24 @@ Brain 2 is trained with 4-bit NF4 QLoRA on top of Apache-2.0 `Qwen/Qwen2.5-Coder
      --lr 1.5e-4 \
      --spawn
    ```
-4. **Validate the new GGUF offline** with strict inference (fails immediately instead of falling back to heuristic if JSON schema fails):
+4. **Download, verify, serve, and validate the new GGUF offline** with strict inference (fails immediately instead of falling back to heuristic if JSON schema fails):
    ```bash
-   ./rust_core/target/release/neurofuzz update --verify-manifest models/universal/manifest.json
+   # After the Modal job completes, pull the new GGUF + .sha256 from neurofuzz-vol
+   mkdir -p models/universal/v2.2.0
+   py_ml/.venv/bin/modal volume get --force neurofuzz-vol \
+     /models/universal/strategist/v2.2.0/neurofuzz-strategist-universal-v2.2.0-q4_k_m.gguf \
+     models/universal/v2.2.0/neurofuzz-strategist-universal-v2.2.0-q4_k_m.gguf
+   py_ml/.venv/bin/modal volume get --force neurofuzz-vol \
+     /models/universal/strategist/v2.2.0/neurofuzz-strategist-universal-v2.2.0-q4_k_m.gguf.sha256 \
+     models/universal/v2.2.0/neurofuzz-strategist-universal-v2.2.0-q4_k_m.gguf.sha256
+   (cd models/universal/v2.2.0 && sha256sum -c neurofuzz-strategist-universal-v2.2.0-q4_k_m.gguf.sha256)
+
+   # Restart llama-server pointing at the new GGUF (use a separate terminal)
+   llama-server -m models/universal/v2.2.0/neurofuzz-strategist-universal-v2.2.0-q4_k_m.gguf \
+     --host 127.0.0.1 --port 8092 -ngl 99 -c 2048 -t 4 --parallel 1
+
+   # Create a sample stall context and run strict GGUF validation
+   printf '{"target":"cjson","stalled_corpus_samples_hex":["7b7d"],"harness_excerpt":"cJSON_Parse"}\n' > /tmp/sample_stall_ctx.json
    py_ml/.venv/bin/python3 py_ml/src/strategist_infer.py \
      --context /tmp/sample_stall_ctx.json \
      --out /tmp/sample_out.json \

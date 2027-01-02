@@ -1,7 +1,7 @@
-# NeuroFuzz v2.0 — Reproducible Linux x86_64 Build & Fuzzing Container
+# NeuroFuzz v2.1.0 — Reproducible Linux x86_64 Build & Fuzzing Container
 # Example:
-#   docker build --build-arg NEUROFUZZ_TARGET=cjson --build-arg NEUROFUZZ_SANITIZER=asan -t neurofuzz:v2 .
-#   docker run --rm neurofuzz:v2 --help
+#   docker build --build-arg NEUROFUZZ_TARGET=cjson --build-arg NEUROFUZZ_SANITIZER=asan -t neurofuzz:v2.1.0 .
+#   docker run --rm neurofuzz:v2.1.0 --help
 
 FROM ubuntu:24.04 AS builder
 
@@ -39,6 +39,7 @@ RUN mkdir -p /opt \
 
 WORKDIR /src/neurofuzz
 COPY . .
+RUN mkdir -p /src/neurofuzz/models
 
 RUN cd rust_core \
     && NEUROFUZZ_TARGET="${NEUROFUZZ_TARGET}" \
@@ -57,12 +58,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         libstdc++6 \
         llvm \
+        python3 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /opt/onnxruntime-linux-x64-${ORT_VERSION}/lib /opt/onnxruntime-linux-x64-${ORT_VERSION}/lib
 COPY --from=builder /src/neurofuzz/rust_core/target/release/neurofuzz /usr/local/bin/neurofuzz
 COPY --from=builder /src/neurofuzz/targets /opt/neurofuzz/targets
 COPY --from=builder /src/neurofuzz/models /opt/neurofuzz/models
+COPY --from=builder /src/neurofuzz/py_ml/src/strategist_infer.py /opt/neurofuzz/py_ml/src/strategist_infer.py
+COPY --from=builder /src/neurofuzz/LICENSE /opt/neurofuzz/LICENSE
+COPY --from=builder /src/neurofuzz/NOTICE /opt/neurofuzz/NOTICE
 
 WORKDIR /opt/neurofuzz
 ENTRYPOINT ["/usr/local/bin/neurofuzz"]
