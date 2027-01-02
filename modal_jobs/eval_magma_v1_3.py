@@ -614,6 +614,8 @@ def _train_brain1_for_magma_target(
             str(onnx_out),
             "--edge-map",
             str(prep_dir / "edge_map.json"),
+            "--max-size-mb",
+            "64",
         ],
         check=True,
     )
