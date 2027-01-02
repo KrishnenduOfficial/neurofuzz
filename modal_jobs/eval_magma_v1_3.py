@@ -279,7 +279,7 @@ def run_magma_smoke(targets: list[str] | None = None, version: str = "v2.1.0") -
                     "--max-tokens",
                     "512",
                     "--timeout",
-                    "30",
+                    "90",
                     "--meta-jsonl",
                     str(meta_p),
                 ],
@@ -537,6 +537,9 @@ def main(
     mode: str = "smoke",
     targets: str = "libpng,libxml2",
     version: str = "v2.1.0",
+    seeds: str = "42,1337,2027",
+    minutes: float = 2.0,
+    stall_sec: int = 10,
     wait: bool = False,
 ) -> None:
     target_list = [t.strip() for t in targets.split(",") if t.strip()]
